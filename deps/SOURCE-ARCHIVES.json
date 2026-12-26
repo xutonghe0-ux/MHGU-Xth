@@ -1,0 +1,26 @@
+[
+  {
+    "file": "src/third_party/sdl3/SDL3-3.4.18.tar.gz",
+    "sha256": "9c75cf16330322c217dedd2e0609f1124f1b54b8633e763467b4684d0f4334a3"
+  },
+  {
+    "file": "src/third_party/shaderc/glslang-16.6.0.tar.gz",
+    "sha256": "9c09b901149c729df745057dafa815278aaa101b84d2b6e14f16a42de52f97f2"
+  },
+  {
+    "file": "src/third_party/shaderc/shaderc-2026.4.tar.gz",
+    "sha256": "f06ce5bcca94e5df7f34e115743597d0ad2e13c5fe9213c67dc8c76031241947"
+  },
+  {
+    "file": "src/third_party/shaderc/SPIRV-Headers-1.4.363.0.tar.gz",
+    "sha256": "5b3a0d099f5c7649e29c0938476c462e71d66ad89a0bde42fa1ba3eb476956c9"
+  },
+  {
+    "file": "src/third_party/shaderc/SPIRV-Tools-1.4.363.0.tar.gz",
+    "sha256": "e6c83a215538fbfd265ccf398d3877985055df1273dbed73912bd05307664688"
+  },
+  {
+    "file": "src/third_party/opus/opus-1.5.2.tar.gz",
+    "sha256": "65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1"
+  }
+]

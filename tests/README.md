@@ -1,0 +1,1 @@
+Legacy test scripts are retained as development evidence. Some expect historical sibling snapshots or Windows host tools. They are not the public build entry point and are not all runnable from a clean checkout. See scripts/verify_public.py for self-contained publication checks.

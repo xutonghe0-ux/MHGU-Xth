@@ -1,0 +1,14 @@
+Public edition Java dependencies
+
+OkHttp 4.12.0 — Copyright Square, Inc. Apache License 2.0.
+https://github.com/square/okhttp
+Okio 3.6.0 — Copyright Square, Inc. Apache License 2.0.
+https://github.com/square/okio
+Kotlin standard library 1.9.10 — Copyright JetBrains s.r.o. and Kotlin Programming Language contributors. Apache License 2.0.
+https://github.com/JetBrains/kotlin
+JetBrains annotations 13.0 — Copyright JetBrains s.r.o. Apache License 2.0.
+https://github.com/JetBrains/java-annotations
+Gradle wrapper — Copyright the original author or authors / Gradle Inc. Apache License 2.0.
+https://github.com/gradle/gradle
+
+See Apache-2.0.txt. Unmodified Java dependencies are resolved from Maven Central by pinned versions. The Gradle wrapper is a build tool and is not packaged in the APK.

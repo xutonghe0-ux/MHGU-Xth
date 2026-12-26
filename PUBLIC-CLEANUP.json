@@ -1,0 +1,22 @@
+{
+  "base": "Xth 0.2.8 fix657",
+  "replaced_pixel_headers": [
+    "wheel_items_atlas.h",
+    "prowler_icons.h",
+    "hud_icons.h",
+    "hud_corners.h",
+    "item_tex.h"
+  ],
+  "removed": [
+    "item_icons.h",
+    "embedded encyclopedia dataset and icons",
+    "old optional Forge payloads",
+    "ASR model binary",
+    "unverified app/chat artwork"
+  ],
+  "original_fix657_untouched": true,
+  "public_build": "0.2.8-fix658-public",
+  "rar_dependency_removed": true,
+  "public_native_compiled": true,
+  "private_signing_inputs_excluded": true
+}

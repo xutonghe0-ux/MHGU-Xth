@@ -1,0 +1,13 @@
+MHGU Xth cloud saves / 云存档
+
+贡献署名 / Credits
+云存档的存档模块来源贡献者：NovemLaurant。
+Save-module source contribution for cloud saves: NovemLaurant.
+
+下列为原有实现及依赖许可证说明。上述贡献署名不变更这些许可证条款。
+The attribution above does not change the implementation and dependency license terms below.
+
+MHGU-Relink cloud saves
+Independent MIT implementation. The save-format layout is compatible with the MHGU/MHXX save tools;
+no GPL-licensed source code is included in this feature.
+Networking: OkHttp 4.12.0 / Okio 3.6.0 / Kotlin 1.9.10, Apache-2.0.

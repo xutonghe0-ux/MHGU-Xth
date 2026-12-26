@@ -1,0 +1,31 @@
+Xth 0.2.8 public source edition / fix658-public
+Game sprite sheets replaced by original generic placeholders. Encyclopedia data and RAR dependency omitted. ZIP/folder import retained. Original fix657 unchanged.
+
+Xth 0.2.8 fix657
+Apply the supplied HBG controls and layout once after package installation or update.
+Retire the legacy full-control initialization and preserve every other weapon profile and shared preferences.
+Keep later HBG edits on normal launches. A package reinstall or update reapplies HBG defaults.
+Preserve rapid A, the independent ammo bar, aiming features and frame generation.
+FSR/NPU and QNN payloads remain removed. Keep 951 game warmup records.
+No phone installation, game restart or device validation.
+
+Xth 0.2.7 fix656
+Independent copy of fix655. Add Hold A rapid fire to volume keys, both edge swipes and every radial/arc action.
+20ms press interval, 10ms down, immediate stop on release/cancel. Actual recognition depends on game sampling and action windows.
+Remove FSR/NPU implementation, controls, models, QNN libraries and deployment interfaces. Preserve frame generation.
+Remove three obsolete projection/screenshot debug hooks and preserve three aiming/event camera hooks.
+Keep 951 game warmup records. Remove dedicated FSR compute pipelines.
+No device installation, game restart or device validation.
+
+Xth 0.2.7 fix655
+Based on fix654. Remove MSAA, FXAA and HDR controls and enhancement paths.
+Shipped pipeline records reduced from 1004 to 951.
+Persist launcher entrance positions independently of weapon layouts.
+Remove the legacy Adreno workaround that required 2x MSAA.
+No device installation or device validation.
+
+Xth 0.2.7 fix654
+Based on fix648. FSR, NPU and frame generation are preserved.
+UI cursor and craft-success audio are loaded from the user's local resident archive at runtime.
+Allow six-slot Dung Bomb taps through the native restraint-item eligibility predicate.
+No device installation or gameplay validation performed.

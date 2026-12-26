@@ -1,0 +1,8 @@
+Xth acknowledgements and maintainer-supplied permission record
+
+MHGU-CraftWheel — NovemLaurant
+MHGU-Mod (Bow overhaul) — Bawts
+
+The Xth maintainer reports obtaining these authors' permission, with acknowledgement requested when publishing source. Original permission records are retained by the maintainer. This notice records that representation and credits the authors. It does not relicense their work beyond the actual permission granted.
+
+This does not grant permission for CAPCOM game assets, other third-party contributions, or remove obligations under separately applicable GPL and other licenses.
