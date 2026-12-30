@@ -1,5 +1,6 @@
 #include <stdbool.h>
 #include "hub_detail571.h"
+#include "delivery_prompt770.h"
 // Where a menu's rows are on screen, learned from what it draws (runtime/hle/menuptr.c uses it for the mouse).
 //
 // The renderer gives every HUD piece of a frame here (nvn/vulkan/exec.c cbuf_info: a 2D piece's matrix: m[12] / m[13] its
@@ -29,6 +30,7 @@ static uint32_t g_prev_lr;
 static int g_prev_row = -1, g_prev_page;
 static volatile int g_log_request;  // (control "pieces": log the next frame's)
 static int g_logging;
+static unsigned deliveryPieces771;
 
 // Where the pieces end up: on a picture not 16:9 the renderer moves them (narrowed toward their side, or flattened
 // toward the top or bottom, a window's pieces as one: exec.c), into a copy of their matrix; its m[12] / m[13] are the
@@ -38,6 +40,9 @@ static const float *g_final[MAX_PIECES];
 void menulearn_request_log(void) { g_log_request = 1; }
 
 void menulearn_piece(const float *m) {
+    // Keep detecting the dialog even when a busy quest fills the learning buffer.
+    if (m[13] >= 540 && m[12] <= 624)
+        deliveryPieces771 |= delivery_piece771(m[12],m[13],m[14],m[0],m[5]);
     if (g_ncur >= MAX_PIECES) return;
     Piece p = {m[12], m[13], m[14], m[0], m[5]};
     menuptr_hub_row509(p.x,p.y,p.w,p.h,p.z);
@@ -423,6 +428,9 @@ static void bounds494_publish(void){
 void menulearn_frame(void) {
     if (g_logging) LOG("[pieces] frame done: %d pieces\n", g_ncur), g_logging = 0;
     if (g_log_request) g_log_request = 0, g_logging = 1;
+    extern void delivery_frame771(unsigned);
+    delivery_frame771(deliveryPieces771);
+    deliveryPieces771 = 0;
     // The choice can be driven entirely by the prompt, without a cursor update.
     // Check its shipped key even when learned variants fill scan_small's array.
     {

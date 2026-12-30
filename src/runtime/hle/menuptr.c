@@ -29,6 +29,7 @@
 //
 // MHGU_MENUPTR_PROBE=1 logs every cursor that changes, with its call.
 #include "reward_receipt.h"
+#include "../delivery_prompt770.h"
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -117,6 +118,7 @@ bool prompt_window_visible537(void){
 }
 // Common native confirmation window, including save and quest-abandon prompts.
 static _Atomic uint64_t prompt529_seen,prompt529_box_seen;
+static _Atomic uint64_t delivery_seen770;
 static _Atomic uint32_t prompt529_owner,prompt529_type,prompt529_request;
 static _Atomic unsigned prompt529_epoch;
 static _Atomic float prompt529_x0,prompt529_y0,prompt529_x1,prompt529_y1;
@@ -129,6 +131,80 @@ void prompt_frame529(float x0,float y0,float x1,float y1){
     atomic_store(&prompt529_x0,x0);atomic_store(&prompt529_y0,y0);
     atomic_store(&prompt529_x1,x1);atomic_store(&prompt529_y1,y1);
     atomic_store(&prompt529_box_seen,plat_now_ns());
+}
+static _Atomic uint32_t deliveryCursor771, deliveryOwner771, deliveryRequest771;
+static _Atomic uint64_t deliveryCursorTime771, deliveryDeadline771;
+static _Atomic unsigned deliveryEpoch771;
+static _Atomic int deliveryMarker771 = -1;
+bool delivery_active770(void) {
+    uint64_t seen = atomic_load(&delivery_seen770);
+    return seen && plat_now_ns() - seen < 150000000ull;
+}
+unsigned delivery_epoch771(void) { return atomic_load(&deliveryEpoch771); }
+
+void delivery_frame771(unsigned bits) {
+    extern int presence_in_quest(void);
+    const uint64_t now = plat_now_ns();
+    const uint64_t updated = atomic_load(&deliveryCursorTime771);
+    const uint32_t cursor = updated && now-updated < 150000000ull ? atomic_load(&deliveryCursor771) : 0;
+    const bool active = delivery_active770();
+    const bool inQuest = (bits || cursor) && presence_in_quest();
+    const bool match = inQuest && delivery_shape771(bits, cursor != 0);
+    static uint64_t lastProbe;
+    if (inQuest && !match && (cursor || (bits & 7) == 7) &&
+        (!lastProbe || now-lastProbe > 5000000000ull)) {
+        LOG("[Xth] delivery771 probe pieces=%x cursor=%d popup=%d\n",bits,cursor!=0,prompt_active529());
+        lastProbe = now;
+    }
+    if (!match) {
+        if (active) {
+            atomic_store(&delivery_seen770,0);
+            atomic_store(&deliveryRequest771,0);
+        }
+        return;
+    }
+    if (!active || cursor != atomic_load(&deliveryOwner771)) {
+        atomic_fetch_add(&deliveryEpoch771,1);
+        atomic_store(&deliveryRequest771,0);
+        atomic_store(&deliveryOwner771,cursor);
+        LOG("[Xth] delivery771 open pieces=%x cursor=%d popup=%d\n",bits,cursor!=0,prompt_active529());
+    }
+    int marker = (bits & DELIVERY_YES) ? 0 : (bits & DELIVERY_NO) ? 1 : -1;
+    atomic_store(&deliveryMarker771,marker);
+    atomic_store(&delivery_seen770,now);
+    // For a visually driven prompt, confirm only after the selected marker moves.
+    if (!cursor && marker >= 0 && now <= atomic_load(&deliveryDeadline771)) {
+        uint32_t request = atomic_load(&deliveryRequest771);
+        if (request && (request & 3) == (unsigned)marker+1 &&
+            atomic_exchange(&deliveryRequest771,0) == request) host_input_press("A",2);
+    }
+}
+void delivery_choose771(int row, unsigned epoch) {
+    if (!delivery_active770() || epoch != delivery_epoch771() || (unsigned)row > 1) return;
+    if (!atomic_load(&deliveryOwner771)) {
+        int marker = atomic_load(&deliveryMarker771);
+        if (marker < 0) return;
+        if (marker == row) { host_input_press("A",2); return; }
+        if (!host_input_press(row ? "RIGHT" : "LEFT",2)) return;
+    }
+    atomic_store(&deliveryDeadline771,plat_now_ns()+350000000ull);
+    atomic_store(&deliveryRequest771,((epoch & 0x3fffffffu)<<2)|(row+1));
+}
+static bool delivery_input771(Cpu *c) {
+    // Both choice engines take the selection byte and the two direction masks.
+    if (!(c->r[2] & BIT_LEFT) || !(c->r[3] & BIT_RIGHT)) return false;
+    atomic_store(&deliveryCursor771,c->r[0]);
+    atomic_store(&deliveryCursorTime771,plat_now_ns());
+    if (!delivery_active770() || atomic_load(&deliveryOwner771) != c->r[0]) return false;
+    uint32_t request = atomic_exchange(&deliveryRequest771,0);
+    if (request && (request>>2)==(delivery_epoch771() & 0x3fffffffu) &&
+        plat_now_ns() <= atomic_load(&deliveryDeadline771)) {
+        unsigned row = (request & 3)-1;
+        ST8(c->r[0],row);
+        c->r[1]=(c->r[1]&~0x60f0u)|0x2000u;
+        LOG("[Xth] delivery771 confirmed row=%u\n",row);
+    }
+    return true;
 }
 int prompt_hit529(float x,float y){
     uint64_t seen=atomic_load(&prompt529_box_seen);
@@ -1797,14 +1873,14 @@ static void cursor_update(Cpu *c) { cursor_update_as(c, &LIST); }
 static void grid_update(Cpu *c) { cursor_update_as(c, &GRID); }
 static void grid_update2(Cpu *c) { cursor_update_as(c, &GRID2); }
 static void choice_update(Cpu *c) {
-    prompt_input529(c);
+    if (!delivery_input771(c)) prompt_input529(c);
     atomic_store(&choice513_lr,c->r[14]&~1u);
     atomic_store(&choice513_seen,plat_now_ns());
     if(!g_town_ns)atomic_store(&front_choice507,c->r[14]&~1u);
     cursor_update_as(c, &CHOICE);
 }
 static void choice_alt513(Cpu *c){
-    prompt_input529(c);
+    if (!delivery_input771(c)) prompt_input529(c);
     atomic_store(&choice513_lr,c->r[14]&~1u);
     atomic_store(&choice513_seen,plat_now_ns());
     cursor_update_as(c,&CHOICE_ALT513);

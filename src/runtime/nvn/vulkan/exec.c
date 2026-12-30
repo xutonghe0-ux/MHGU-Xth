@@ -42,6 +42,7 @@
 #endif
 #include "../../touch.h"
 #include "../../village_touch512.h"
+#include "../../delivery_prompt770.h"
 #include "../../smith_layout550.h"
 extern bool smith_active550(void);
 void touch_loading_seen(void);
@@ -4706,6 +4707,22 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         extern bool hubak_touch510(int*,int*,int*);
         extern bool menuptr_town_modal512(void);
         const float *vp512=(const float *)G2H((uint32_t)r.addr);
+        extern bool delivery_active770(void);
+        static uint64_t deliveryFrame770 = UINT64_MAX;
+        static bool delivery770;
+        if (deliveryFrame770 != g_present_count) {
+            deliveryFrame770 = g_present_count;
+            delivery770 = delivery_active770();
+        }
+        if (delivery770 && vp512[12]>=-5 && vp512[12]<=624 &&
+            vp512[13]>=540 && vp512[13]<=712 && vp512[14]>=90 && vp512[14]<110) {
+            float t[4];
+            delivery_map770(g_render_aspect,t);
+            VkSpan sp=vk_transient_copy(G2H((uint32_t)r.addr),size,256);
+            apply519((float *)sp.ptr,t);
+            ui_relax_scissor=true;
+            return ubo_span(sp,size);
+        }
         extern bool weapon_guide559(void);
         static uint64_t guideFrame559=UINT64_MAX;
         static bool guide559;

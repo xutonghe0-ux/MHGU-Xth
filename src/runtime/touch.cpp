@@ -111,6 +111,10 @@ extern "C" uint32_t palico_hit527(float,float,int *,int *);
 extern "C" bool palico_commit527(uint32_t,unsigned,int,int,float,float);
 extern "C" bool host_input_mouse_free(void);
 #include "village_touch512.h"
+#include "delivery_prompt770.h"
+extern "C" bool delivery_active770(void);
+extern "C" unsigned delivery_epoch771(void);
+extern "C" void delivery_choose771(int,unsigned);
 #include "smith_layout550.h"
 extern "C" bool smith_active550(void);
 extern "C" bool menuptr_town_modal512(void);
@@ -1814,6 +1818,7 @@ struct Finger {
     bool holdInner558;
     bool yStarted574;
     bool longYBeforeSwipe761;
+    bool resumedValor769, initialDrawn769, sawValor769;
 
     uint64_t radial_sent;
     int adaptive_choice;
@@ -1889,6 +1894,9 @@ struct GesturePreInputWindow {
 };
 struct State {
     GestureOutput outputs[18];
+    uint32_t releasedYHunter769 = 0;
+    uint64_t releasedYUntil769 = 0;
+    bool releasedYValor769 = false;
     GesturePreInputWindow preInput[64];
     uint64_t edge_until[2], edge_mask[2];
     uint16_t shortcut_item = 176;  // Small Barrel Bomb until the player binds another item.
@@ -2164,6 +2172,7 @@ void cancel_item_gestures(State &s) {
 }
 
 void clear_layout_input(State &s) {
+    s.releasedYHunter769=0;
     s.rapidA656={};
     for (auto &out : s.outputs) out = GestureOutput{};
     s.toggleR566=s.toggleZL570=false;
@@ -3071,6 +3080,24 @@ static bool gestureArt556(State &s,int action,bool radial,uint64_t held=0,bool a
 }
 static bool queueGuardDirection765(State &s, int key, int lx, int ly, bool drawn, uint64_t now);
 #include "gesture_output676.inc"
+
+static bool valorMotion769(uint32_t hunter) {
+    const unsigned action = weapon_action(hunter);
+    return action == 0x10114u || action == 0x10115u;
+}
+
+static bool drawnValorSlot769(int stage) {
+    return valorTrigger716(immediateYValorBinding762(radialBinding723(stage == 2 ? 11 : 10)));
+}
+
+// A second Y contact can arrive after weapon_drawn() has already switched to sheathed.
+static bool resumeValor769(State &s, uint64_t now) {
+    const uint32_t hunter = weapon_hunter();
+    const bool resume = hunter && hunter == s.releasedYHunter769 && now <= s.releasedYUntil769 &&
+                        (s.releasedYValor769 || valorMotion769(hunter));
+    s.releasedYHunter769 = 0;
+    return resume && (drawnValorSlot769(1) || drawnValorSlot769(2));
+}
 static bool preY579(int a){
     return (a>=SW_PRE_R569 && a<=SW_PRE_RX569) || a==SW_PRE_STICK579;
 }
@@ -3169,6 +3196,11 @@ static void direction561(State &s, Finger &f, int action, uint64_t now) {
 // Normal inner gestures wait for release. Held chords follow the finger. Outer gestures commit exactly once even if charge changes.
 static uint64_t radial_input(State &s,Finger &f,uint64_t now,bool release) {
     if(!release){
+        if (f.ctl == C_SHEATHE && s.in_quest && f.drawn544 && !f.radial_stage &&
+            f.radial_sent && !f.sawValor769)
+            f.sawValor769 = valorMotion769(weapon_hunter());
+        if (f.resumedValor769 && f.customSlot && s.outputs[f.customSlot-1].valorImmediate761)
+            return 0;
         const int base=f.ctl==C_SHEATHE ? (f.drawn544?10:12) :
                        (f.drawn544?0:4)+(f.ctl==C_HEAVY?2:0);
         const auto holdOnRelease=[](int action){
@@ -5348,6 +5380,22 @@ extern "C" bool touch_event(const SDL_Event *e) {
             if (f->part) to_menu(e);
             return true;
         }
+        if (!s.edit && !s.typing && delivery_active770()) {
+            float gx,gy;
+            village_point512(x,y,s.w,s.h,g_render_aspect,&gx,&gy);
+            int row = delivery_hit770(gx,gy);
+            fprintf(stderr,"[Xth] delivery771 down %.1f %.1f row=%d\n",gx,gy,row);
+            if (row >= 0) {
+                f->kind = F_QBACK;
+                f->ctl = 771;
+                f->simple_mode = row;
+                f->btn = delivery_epoch771();
+                for (const auto &other:s.f)
+                    if (&other != f && other.kind == F_QBACK && other.ctl == 771) f->done=true;
+                return true;
+            }
+            if (row == -1) return true;
+        }
         if(!s.edit && !s.typing && !padHit465(x,y,s.w,s.h) && !prompt_active529() && visible_choice522()<0){
             unsigned end=expedition_finish704();
             unsigned page=end?end:expedition_page703();
@@ -6062,6 +6110,9 @@ extern "C" bool touch_event(const SDL_Event *e) {
                 f->drawn544 = c == C_SHEATHE && s.in_quest ? weapon_drawn() == 1 :
                             s.in_quest ? swipe_drawn601() != 0 : s.drawn == 1;
                 if(c==C_SHEATHE){
+                    f->initialDrawn769 = f->drawn544;
+                    f->resumedValor769 = s.in_quest && resumeValor769(s, now);
+                    if (f->resumedValor769) fprintf(stderr, "[Xth] Y769 resumed Valor after release\n");
                     s.pending569=0;
                 }
                 f->radial_outer=outer_radius(s.layout,c,key.r);
@@ -6130,6 +6181,18 @@ extern "C" bool touch_event(const SDL_Event *e) {
     }
     Finger *f = finger(s, e->tfinger.fingerID);
     if (!f) return true;
+    if (f->kind==F_QBACK && f->ctl==771) {
+        if (hypotf(x-f->x0,y-f->y0)>.025f*s.h || overlay_menu_open() || s.edit || s.typing)
+            f->done=true;
+        if (e->type==SDL_EVENT_FINGER_UP && !f->done) {
+            float gx,gy;
+            village_point512(x,y,s.w,s.h,g_render_aspect,&gx,&gy);
+            if (delivery_hit770(gx,gy)==f->simple_mode)
+                delivery_choose771(f->simple_mode,(unsigned)f->btn);
+        }
+        if (e->type!=SDL_EVENT_FINGER_MOTION) *f={};
+        return true;
+    }
     if(f->kind==F_QBACK && f->ctl==715){
         if(overlay_menu_open() || s.edit || s.typing || reveal465 || prompt_window_visible537() ||
            menuptr_choice513() || visible_choice522()>=0 || f->btn!=online_board_epoch715())f->done=true;
@@ -6263,9 +6326,9 @@ extern "C" bool touch_event(const SDL_Event *e) {
         if(f->ctl!=C_SHEATHE && s.in_quest && f->radial_stage<2 && !f->customSlot && !f->holdX617.phase)
             f->drawn544=swipe_drawn601()!=0;
         const bool longY = s.in_quest && f->ctl == C_SHEATHE &&
-                           (f->radial_stage ? f->longYBeforeSwipe761 : longAttack558(*f, event_ns));
-        const bool longYOuter = longY &&
-            valorTrigger716(immediateYValorBinding762(radialBinding723(radialBase723(*f) + 1)));
+                           (f->resumedValor769 || (f->radial_stage ? f->longYBeforeSwipe761 : longAttack558(*f, event_ns)));
+        const bool longYOuter = longY && (f->resumedValor769 ? drawnValorSlot769(2) :
+            valorTrigger716(immediateYValorBinding762(radialBinding723(radialBase723(*f) + 1))));
         const bool immediateOuter = longYOuter || outerImmediate723(*f);
         // Use the last tracked motion for guarded outer bindings.
         float ex604=e->tfinger.x*f->radial_w,ey604=e->tfinger.y*f->radial_h;
@@ -6305,7 +6368,9 @@ extern "C" bool touch_event(const SDL_Event *e) {
             if(crossed>=0) s.edge_until[crossed]=0;
             if(stage!=f->radial_stage) {
                 if (stage && !f->radial_stage && f->ctl == C_SHEATHE)
-                    f->longYBeforeSwipe761 = longAttack558(*f, event_ns);
+                    f->longYBeforeSwipe761 = longY;
+                if (f->resumedValor769)
+                    f->drawn544 = f->initialDrawn769 || drawnValorSlot769(stage);
                 if(f->ctl!=C_SHEATHE && s.in_quest && !f->holdX617.phase)f->drawn544=swipe_drawn601()!=0;
                 const int innerY574=f->ctl==C_SHEATHE ? config_live_gesture556(10) : -1;
                 const bool keepY574=stage==1 && s.in_quest && f->drawn544 &&
@@ -6363,6 +6428,12 @@ extern "C" bool touch_event(const SDL_Event *e) {
             // A second finger can enter Valor after the attack went down.
             if(f->ctl!=C_SHEATHE && f->radial_stage && s.in_quest)f->drawn544=swipe_drawn601()!=0;
             if(f->radial_stage==1 || long561(*f,event_ns))rangeFeedback();
+            if (s.in_quest && f->ctl == C_SHEATHE && !f->radial_stage && f->drawn544 &&
+                !f->resumedValor769) {
+                s.releasedYHunter769 = weapon_hunter();
+                s.releasedYUntil769 = now + 650*MS;
+                s.releasedYValor769 = f->sawValor769 || valorMotion769(s.releasedYHunter769);
+            }
             uint64_t mask=radial_input(s,*f,now,true);
             uint64_t elapsed=now-f->radial_sent;
             if(mask && elapsed<MIN_PRESS) {
@@ -7612,6 +7683,7 @@ extern "C" uint64_t touch_input(bool pad_connected, bool typing, uint64_t *butto
     (void)advance539();
     outside_update529();
     if ((touch_loading_active() && !prompt_active529()) || host_input_mouse_free()) {
+        s.releasedYHunter769=0;
         s.rapidA656={};
         for (auto &out : s.outputs) out = GestureOutput{};
         for (auto &window : s.preInput) window = {};
@@ -7840,6 +7912,13 @@ extern "C" uint64_t touch_input(bool pad_connected, bool typing, uint64_t *butto
         s.ammo_pulse = {};
         s.run = false;
     }
+    if (s.releasedYHunter769) {
+        if (!s.in_quest || hunter != s.releasedYHunter769 || now > s.releasedYUntil769 ||
+            menu || s.menu || !visible || typing || s.edit || s.wheel_open)
+            s.releasedYHunter769 = 0;
+        else if (!s.releasedYValor769)
+            s.releasedYValor769 = valorMotion769(hunter);
+    }
     if(menu || s.menu || !visible || typing || s.edit || s.wheel_open){
         s.pending569=s.arcNext569=0;
         for(auto &p:s.pulse)if(p.arc569 || p.pending582 || p.wait583 || p.local606)p={};
@@ -7848,6 +7927,7 @@ extern "C" uint64_t touch_input(bool pad_connected, bool typing, uint64_t *butto
     }
     // (while a menu is open the fingers are its mouse: nothing of theirs reaches the game or the menu's controller)
     if (menu) {
+        s.releasedYHunter769=0;
         s.rapidA656={};
         for (auto &out : s.outputs) out = GestureOutput{};
         for (auto &window : s.preInput) window = {};
@@ -8713,6 +8793,7 @@ extern "C" bool touch_lock_on(void) { return g_lock_shots.load(); }
 // The app goes to the background (Android): every finger is gone (their ups will not come)
 static void reset_touch_input(State &s) {
     for (auto &window : s.preInput) window = {};
+    s.releasedYHunter769=0;
     s.rapidA656={};
     for (auto &out : s.outputs) out = GestureOutput{};
     for(auto &v:volumeEvent614)v.store(0);
