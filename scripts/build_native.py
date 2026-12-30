@@ -5,7 +5,12 @@ ndk=Path(os.environ['ANDROID_NDK_HOME'])
 deps=Path(os.environ.get('XTH_DEPS',str(r/'deps/out/arm64-v8a')))
 cm=os.environ.get('CMAKE','cmake');ninja=os.environ.get('NINJA','ninja')
 b=r/'build/native';b.mkdir(parents=True,exist_ok=True)
-cmd=[cm,'-S',str(r/'src/native'),'-B',str(b),'-G','Ninja','-DCMAKE_MAKE_PROGRAM='+ninja,'-DCMAKE_TOOLCHAIN_FILE='+str(ndk/'build/cmake/android.toolchain.cmake'),'-DANDROID_ABI=arm64-v8a','-DANDROID_PLATFORM=android-28','-DANDROID_STL=c++_shared','-DCMAKE_BUILD_TYPE=Release','-DMHGU_SRC='+str(r/'src'),'-DDEPS='+str(deps),'-DGAMELIB_ID='+(r/'src/android/app/src/main/assets/gamelib_id.txt').read_text().strip(),'-DSHADER_ID=a265024c00000006','-DMHGU_VERSION=0.2.8-fix658-public']
+cmd=[cm,'-S',str(r/'src/native'),'-B',str(b),'-G','Ninja','-DCMAKE_MAKE_PROGRAM='+ninja,'-DCMAKE_TOOLCHAIN_FILE='+str(ndk/'build/cmake/android.toolchain.cmake'),'-DANDROID_ABI=arm64-v8a','-DANDROID_PLATFORM=android-28','-DANDROID_STL=c++_shared','-DCMAKE_BUILD_TYPE=Release','-DMHGU_SRC='+str(r/'src'),'-DDEPS='+str(deps),'-DGAMELIB_ID='+(r/'src/android/app/src/main/assets/gamelib_id.txt').read_text().strip(),'-DSHADER_ID=a265024c00000006','-DMHGU_VERSION=0.2.9-public']
+env = os.environ.copy()
+env["CARGO_TARGET_ARMV7A_NONE_EABI_RUSTFLAGS"] = "-Ctarget-feature=+vfp3,+d32,-neon,-soft-float"
+subprocess.run([os.environ.get("XTH_CARGO", "cargo"), "build", "--locked", "--release",
+                "--manifest-path", str(r/"src/runtime/gu/Cargo.toml"),
+                "--target", "armv7a-none-eabi", "--target-dir", str(r/"build/gu")], env=env, check=True)
 subprocess.run([x.replace(chr(92),'/') for x in cmd],check=True)
 subprocess.run([cm,'--build',str(b),'--target','main','--parallel',os.environ.get('JOBS','6')],check=True)
 j=r/'src/android/app/src/main/jniLibs/arm64-v8a';j.mkdir(parents=True,exist_ok=True)

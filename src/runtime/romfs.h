@@ -27,3 +27,10 @@ typedef struct RomfsImage RomfsImage;
 RomfsImage *romfs_image_open(const char *dir);
 uint64_t romfs_image_size(const RomfsImage *im);
 uint64_t romfs_image_read(const RomfsImage *im, uint8_t *dst, uint64_t off, uint64_t size);
+
+int romfs_list_count(const char *dir);
+int romfs_list_at(const char *dir,int index,char *out,int outsz);
+
+// Render-thread-only diagnostics; no polling thread or file logging on the read hot path.
+void romfs_trace_loading_seen(uint64_t now);
+void romfs_trace_tick(uint64_t now, int scene);

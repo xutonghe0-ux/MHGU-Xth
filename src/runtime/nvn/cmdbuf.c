@@ -59,7 +59,16 @@ NVN(nvnCommandBufferSetCommandMemoryCallbackEnabled) { (void)c; NVN_NOOP(); }
 static CmdRec *rec(Cpu *c, NvnCmdBuf *cb, uint32_t op, uint32_t extra) {
     uint32_t size = (uint32_t)((sizeof(CmdRec) + extra + 7) & ~7u);
     for (int tries = 0; !cb->mem || cb->used + size + JUMP_RESERVE > cb->size; tries++) {
-        if (!cb->callback || tries == 2) FATAL("nvn: out of command memory (need %u)\n", size);
+        static bool reported;
+        if (cb->mem && cb->used && (!reported || !cb->callback || tries == 2)) {
+            extern void nvn_frame_report(const uint64_t (*pieces)[2], int npieces);
+            const uint64_t pieces[1][2] = {{cb->mem, cb->used}};
+            nvn_frame_report(pieces, 1);
+            reported = true;
+        }
+        if (!cb->callback || tries == 2) {
+            FATAL("nvn: out of command memory (need %u)\n", size);
+        }
         uint32_t saved[16];
         memcpy(saved, c->r, sizeof saved);
         // callback(NVNcommandBuffer *, NVNcommandBufferMemoryEvent, size_t minSize, void *data)

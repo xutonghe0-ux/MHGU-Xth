@@ -6,6 +6,10 @@
 static inline bool expedition_sheet590(int mode,unsigned cursor,float y){
     return mode==24 && (cursor==0x3b8514u || cursor==0x3b7d88u) && y>=500 && y<620;
 }
+// Nameplate and dialogue share the native bottom-left anchor across y=596.
+static inline bool npc_strip701(float x,float y,float z){
+    return x>=-5 && x<=624 && y>=540 && y<=712 && fabsf(z-96.f)<.5f;
+}
 #define VILLAGE_GUIDE_SCALE512 1.25f
 // Bottom dialogue centre (312,650) moves to the picture centre.
 static inline void dialogue518(float aspect,float *t){

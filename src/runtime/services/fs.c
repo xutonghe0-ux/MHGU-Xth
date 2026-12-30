@@ -66,6 +66,8 @@ static void dlc_storage(Service *s, IpcReq *req, IpcResp *resp) {
     }
 }
 
+#include "../runtime_mod.h"
+
 static Service *open_romfs_storage(void) {
     static bool opened;
     if (!opened) {
@@ -73,6 +75,7 @@ static Service *open_romfs_storage(void) {
         snprintf(base, sizeof base, "%s/romfs", g_game_dir);
         const char *layers[MODS_MAX];
         int n = mods_romfs_layers(layers, MODS_MAX);
+        n += runtime_mods_romfs_layers(layers + n, MODS_MAX - n);
         if (!romfs_open(base, layers, n)) {
             rt_blame(EXIT_CANT_START);  // (the game files: missing, or not readable)
             FATAL("cannot read the game's romfs folder (%s)\n", base);

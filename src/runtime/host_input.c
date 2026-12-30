@@ -49,6 +49,8 @@
 #include "rt.h"
 #include "textinput.h"
 #include "touch.h"
+#include "touch_track.h"
+#include "touch_buttons.h"
 
 #define B(x) (1ull << (x))
 
@@ -256,6 +258,14 @@ static void mods_mouse_event(const SDL_Event *e) {
     SDL_UnlockSpinlock(&mods_lock);
 }
 
+void host_input_rm_mouse(HostMouse *out) {
+    SDL_LockSpinlock(&mods_lock);
+    out->x = mods_mouse.x, out->y = mods_mouse.y, out->inside = mods_mouse.inside;
+    out->buttons = mods_mouse.held | mods_mouse.pressed;
+    out->dx = mods_mouse.dx, out->dy = mods_mouse.dy;
+    SDL_UnlockSpinlock(&mods_lock);
+}
+
 void host_input_mouse_take(HostMouse *out) {
     SDL_LockSpinlock(&mods_lock);
     out->x = mods_mouse.x, out->y = mods_mouse.y, out->inside = mods_mouse.inside;
@@ -268,7 +278,7 @@ void host_input_mouse_take(HostMouse *out) {
 // ---- the key pressed, for a mod's own keybind menu (forge_input_getKeyPressed): the first key, mouse button or wheel
 // notch since the last take, as [Keybinds] codes it, whoever took it. Not the port's own keys (keymap.h), which a row
 // can't have, but Esc: to cancel with, as the settings menu does.
-static SDL_AtomicInt mods_key;
+static SDL_AtomicInt mods_key, rm_key;
 
 static void mods_key_event(const SDL_Event *e) {
     int code = 0;
@@ -285,7 +295,10 @@ static void mods_key_event(const SDL_Event *e) {
         break;
     }
     }
-    if (code && (code == SDL_SCANCODE_ESCAPE || !key_reserved(code))) SDL_CompareAndSwapAtomicInt(&mods_key, 0, code);
+    if (code && (code == SDL_SCANCODE_ESCAPE || (!key_reserved(code) && code != config_live_forge_key()))) {
+        SDL_CompareAndSwapAtomicInt(&mods_key, 0, code);
+        SDL_CompareAndSwapAtomicInt(&rm_key, 0, code);
+    }
 }
 
 int host_input_key_take(void) { return SDL_SetAtomicInt(&mods_key, 0); }
@@ -1117,6 +1130,18 @@ void host_input_event(const SDL_Event *e) {
     mods_mouse_event(e);  // (the mouse for mods: every event, whoever takes it)
     mods_key_event(e);
     if (e->type == SDL_EVENT_FINGER_UP && textinput_active()) textinput_tap();  // (the screen keyboard, if hidden)
+    if (e->type==SDL_EVENT_FINGER_DOWN && pause_held() && !overlay_menu_open() &&
+        e->tfinger.x>.25f && e->tfinger.x<.75f && e->tfinger.y>.40f && e->tfinger.y<.60f && pause_resume()) return;
+    if (e->type == SDL_EVENT_FINGER_DOWN || e->type == SDL_EVENT_FINGER_UP ||
+        e->type == SDL_EVENT_FINGER_MOTION || e->type == SDL_EVENT_FINGER_CANCELED) {
+        int phase = e->type == SDL_EVENT_FINGER_DOWN ? TOUCH_PHASE_DOWN :
+                    e->type == SDL_EVENT_FINGER_MOTION ? TOUCH_PHASE_MOVE : TOUCH_PHASE_UP;
+        SDL_Window *win = ui_window();
+        int w = 0, h = 0;
+        if (win) SDL_GetWindowSize(win, &w, &h);
+        touch_track_event(TOUCH_SRC_TOUCH, (int)e->tfinger.fingerID, phase, e->tfinger.x, e->tfinger.y,
+                          h > 0 ? (float)w / h : 16.f / 9.f);
+    }
     if (touch_event(e)) return;  // (fingers: the touch controls, or the settings menu's mouse: runtime/touch.cpp)
     if (overlay_event(e)) return;  // (Forge's menu open: keyboard and mouse are its)
     if (chat_mouse(e)) return;  // (typing a line of chat: the mouse drags its box)
@@ -1339,6 +1364,9 @@ static void rumble_update(void) {
     static bool wireless;
     uint32_t v = input_rumble();
     haptics_rumble(v);
+    unsigned percent = config_live_vibration_strength();
+    v = (haptics_scale(v >> 16, percent, 65535) << 16) |
+        haptics_scale(v & 0xffff, percent, 65535);
     uint64_t now = plat_now_ns();
     if (v && !on_ns) on_ns = now, peak = 0, sends = 0;  // (the log: each rumble's length, strongest motor values, reports)
     if (v) peak = ((v >> 16) > (peak >> 16) ? v & 0xFFFF0000u : peak & 0xFFFF0000u) | ((v & 0xFFFF) > (peak & 0xFFFF) ? v & 0xFFFF : peak & 0xFFFF);
@@ -1346,6 +1374,10 @@ static void rumble_update(void) {
         LOG("[input] rumble %.0f ms, low %u high %u, %u strength(s) sent%s\n", (now - on_ns) / 1e6, peak >> 16, peak & 0xFFFF,
             sends, pad ? (wireless ? " (wireless)" : "") : " (no controller)");
         on_ns = 0;
+    }
+    if (haptics_gamepad_update(pad)) {
+        sent = 0;  // Refresh native rumble after the custom waveform.
+        return;
     }
     if (!pad) { sent_pad = NULL; return; }
     if (pad != sent_pad)
@@ -1527,7 +1559,47 @@ static uint64_t act_update(uint64_t b, uint64_t script_b, bool suppress, bool mi
     return b;
 }
 
+#define GAME_STICK_DEADZONE 0.395f
+static void stick_deadzone(int *x, int *y, int percent) {
+    float fx = (float)*x / 32767.0f, fy = (float)*y / 32767.0f, d = (float)percent / 100.0f;
+    float m = sqrtf(fx * fx + fy * fy);
+    if (m <= d || m <= 0.0f) {
+        *x = *y = 0;
+        return;
+    }
+    float tilt = GAME_STICK_DEADZONE + (1.0f - GAME_STICK_DEADZONE) * ((m > 1.0f ? 1.0f : m) - d) / (1.0f - d);
+    *x = (int)lrintf(fx / m * tilt * 32767.0f), *y = (int)lrintf(fy / m * tilt * 32767.0f);
+}
+
+static void choose_controller747(void) {
+    char choice[160], guid[33];
+    config_live_controller747(choice, sizeof choice);
+    if (!*choice) {
+        if (!pad && npads) pad = pads[0].pad;
+        return;
+    }
+    SDL_Gamepad *chosen = NULL;
+    for (int i = 0; i < npads; ++i) {
+        SDL_Gamepad *candidate = pads[i].pad;
+        SDL_GUIDToString(SDL_GetGamepadGUIDForID(SDL_GetGamepadID(candidate)), guid, sizeof guid);
+        if (!strcmp(guid, choice)) {
+            chosen = candidate;
+            if (candidate == pad) break;
+        }
+    }
+    pad = chosen;
+}
+
 void host_input_update(void) {
+    choose_controller747();
+    const bool *keys747 = SDL_GetKeyboardState(NULL);
+    unsigned directions747 = 0;
+    if (keys747 && (keys747[SDL_SCANCODE_LALT] || keys747[SDL_SCANCODE_RALT]) &&
+        !overlay_menu_open() && !textinput_active() && !chat_active())
+        directions747 = keys747[SDL_SCANCODE_LEFT] | (keys747[SDL_SCANCODE_RIGHT] << 1) |
+                        (keys747[SDL_SCANCODE_UP] << 2) | (keys747[SDL_SCANCODE_DOWN] << 3);
+    extern void mousecam_keys747(unsigned keys);
+    mousecam_keys747(directions747);
     if (nscript < 0) script_parse(), padmap_init();
     padmap_poll();
     rumble_update();
@@ -1625,6 +1697,10 @@ void host_input_update(void) {
                      SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX), -SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY)};
         for (int i = 0; i < 4; i++)
             if (ax[i] > -3000 && ax[i] < 3000) ax[i] = 0;
+        for (int side = 0; side < 2; ++side) {
+            int deadzone = config_live_stick_deadzone(side);
+            if (deadzone) stick_deadzone(&ax[side * 2], &ax[side * 2 + 1], deadzone);
+        }
         lx += ax[0], ly += ax[1], rx += ax[2], ry += ax[3];
         extern bool weapon_prowler_run_allowed(void);
         extern int presence_in_quest(void);
@@ -1824,5 +1900,74 @@ void host_input_update(void) {
     }
 #endif
     b = act_update(b, script_b | (touch_b & b), menu || (typing && !chat_active()), mix_cancel);
+    if (!menu && !typing) b |= touch_buttons_bits();
     input_set(b, clamp_axis(lx), clamp_axis(ly), clamp_axis(rx), clamp_axis(ry));
+}
+
+#include "touch_buttons.h"
+int host_input_rm_key_take(void) { return SDL_SetAtomicInt(&rm_key, 0); }
+const char *host_input_key_name(int code) { return config_key_name(code); }
+int host_input_key_code(const char *name) { return config_key_code(name); }
+
+// ---- [Keybinds] rows for Runtime Mods (Forge forge_input_*Keybind parity; P4.3) ------------------------------
+static int rm_bind_of(const char *row) {
+    const ConfigSetting *s = row ? config_setting(row) : NULL;
+    for (int i = 0; s && i < BINDS; i++)
+        if (config_bind_setting(i) == s) return i;
+    return -1;
+}
+int host_input_bind_get(const char *row, char *out, int outsz) {
+    int b = rm_bind_of(row);
+    if (b < 0 || !out || outsz < 2) return b < 0 ? -1 : 0;
+    int keys[BIND_KEYS];
+    for (int k = 0; k < BIND_KEYS; k++) keys[k] = config_player_bind(b, k);
+    config_format_keys(keys, out, (size_t)outsz);
+    return 1;
+}
+int host_input_bind_mod(const char *row, char *out, int outsz) {
+    int b = rm_bind_of(row);
+    if (b < 0 || !out || outsz < 2) return b < 0 ? -1 : 0;
+    if (!config_mod_bound(b)) return 0;
+    int keys[BIND_KEYS];
+    for (int k = 0; k < BIND_KEYS; k++) keys[k] = config_live_bind(b, k);
+    config_format_keys(keys, out, (size_t)outsz);
+    return 1;
+}
+int host_input_bind_set(const char *row, const char *text) {
+    int b = rm_bind_of(row);
+    if (b < 0) return -1;
+    if (!text) { config_mod_bind(b, NULL); return 1; }
+    int keys[BIND_KEYS], chat = config_live_chat_key(), pause = config_live_pause_key(), menu = config_live_forge_key();
+    if (!config_parse_keys(text, keys)) return 0;
+    if (!keys[0] && SDL_strncasecmp(text + strspn(text, " \t"), "none", 4)) return 0;
+    for (int k = 0; k < BIND_KEYS; k++)
+        if (keys[k] && (keys[k] == chat || keys[k] == pause || keys[k] == menu)) return 0;
+    config_mod_bind(b, keys);
+    return 1;
+}
+
+int host_input_scripted_held(int *out, int max) {
+    if (!out || max <= 0) return 0;
+    if (nscript < 0) script_parse();
+    uint64_t frame = g_present_count, sb = 0;
+    for (int i = 0; i < nscript; i++) {
+        const ScriptStep *st = &script[i];
+        if (frame >= st->start && frame < st->start + st->len) sb |= st->buttons;
+    }
+    sb |= touch_buttons_bits();  // Runtime Mod virtual buttons are scripted pad input (rm.input_*/style.commands see them)
+    if (!sb) return 0;
+    static const struct { int btn; int code; } fixed[] = {
+        {BTN_A, ACT_PAD + SDL_GAMEPAD_BUTTON_SOUTH}, {BTN_B, ACT_PAD + SDL_GAMEPAD_BUTTON_EAST},
+        {BTN_X, ACT_PAD + SDL_GAMEPAD_BUTTON_WEST}, {BTN_Y, ACT_PAD + SDL_GAMEPAD_BUTTON_NORTH},
+        {BTN_L, ACT_PAD + SDL_GAMEPAD_BUTTON_LEFT_SHOULDER}, {BTN_R, ACT_PAD + SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER},
+        {BTN_PLUS, ACT_PAD + SDL_GAMEPAD_BUTTON_START}, {BTN_MINUS, ACT_PAD + SDL_GAMEPAD_BUTTON_BACK},
+        {BTN_UP, ACT_PAD + SDL_GAMEPAD_BUTTON_DPAD_UP}, {BTN_DOWN, ACT_PAD + SDL_GAMEPAD_BUTTON_DPAD_DOWN},
+        {BTN_LEFT, ACT_PAD + SDL_GAMEPAD_BUTTON_DPAD_LEFT}, {BTN_RIGHT, ACT_PAD + SDL_GAMEPAD_BUTTON_DPAD_RIGHT},
+        {BTN_LSTICK, ACT_PAD + SDL_GAMEPAD_BUTTON_LEFT_STICK}, {BTN_RSTICK, ACT_PAD + SDL_GAMEPAD_BUTTON_RIGHT_STICK},
+        {BTN_ZL, ACT_PAD_LT}, {BTN_ZR, ACT_PAD_RT},
+    };
+    int n = 0;
+    for (unsigned i = 0; i < sizeof fixed / sizeof *fixed && n < max; i++)
+        if (sb & B(fixed[i].btn)) out[n++] = fixed[i].code;
+    return n;
 }

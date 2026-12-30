@@ -19,6 +19,7 @@ bool hbg_center605(uint32_t hunter){
     return hunter && atomic_load(&center_owner605)==hunter && hbg_scope_held602();
 }
 extern void quest_bow607(uint32_t,uint32_t);
+extern float shoulder_depth675(uint32_t,const float*,const float*);
 extern void camera606(uint32_t,uint32_t);
 static void quest601(Cpu *c){
     uint32_t cam=c->r[0];
@@ -56,6 +57,20 @@ static void lookat(Cpu *c) {
             memcpy(eye,G2H(cam+0x40),12);memcpy(target,G2H(cam+0x60),12);
             memcpy(up,G2H(cam+0x50),12);memcpy(pos,G2H(h+0x40),12);
             changed=hbg_view600(eye,target,up,pos,a,b);
+            if (changed) {
+                float forward[3];
+                float length = 0;
+                for (int i = 0; i < 3; ++i) {
+                    forward[i] = target[i] - eye[i];
+                    length += forward[i] * forward[i];
+                }
+                length = sqrtf(length);
+                for (int i = 0; i < 3; ++i) forward[i] /= length;
+                float depth = shoulder_depth675(h, pos, forward);
+                for (int i = 0; i < 3; ++i)
+                    b[i] = pos[i] + forward[i] * depth;
+                b[1] += 110.f;
+            }
             if(changed){hbg_blend601(eye,target,a,b,view601.ticks);memcpy(G2H(cam+0x40),a,12);memcpy(G2H(cam+0x60),b,12);}
         }
     }

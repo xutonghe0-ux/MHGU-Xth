@@ -22,6 +22,11 @@
 #include "mods.h"
 #include "romfs.h"
 #include "engine_module.h"
+#include "runtime_mod.h"
+#include "runtime_render_hooks.h"
+#include "net/ldn_mod.h"
+#include "net/net.h"
+#include "nvn/vulkan/mod_shaders.h"
 #include "app_actions.h"
 #include "format_reset.h"
 #include "net/discord.h"
@@ -109,7 +114,24 @@ static void boot(const char *root) {
     { void autojoin_init(void); autojoin_init(); }
     { void hubak_init(void); hubak_init(); }
     { void emjump_init(void); emjump_init(); }
+    runtime_mods_make_dir();
+    extern int hle_route_replace(const char *, HostFn, HostFn *);
+    extern int hle_route_restore(const char *, HostFn, HostFn);
+    rm_render_bind_nvn_args(rm_render_nvn_args_bridge);
+    rm_render_bind_hooks((RmRenderRouteHookFn)hle_route_replace, (RmRenderRouteRestoreFn)hle_route_restore,
+                         (RmRenderRouteLookupFn)hle_lookup_impl, (RmRenderRouteRegisterFn)hle_register);
+    static const RmNetLdnOps net_ops = {
+        vsock_host_open_udp, vsock_host_sendto, vsock_host_recvfrom, vsock_host_close,
+        ldn_own_ip, ldn_broadcast_ip
+    };
+    rm_net_ldn_bind(&net_ops);
     forge_init();  // (Forge plugins in the mods: runtime/forge.c)
+    runtime_mods_init(MHGU_VERSION);
+    extern void gu_content_init(void);
+    if (runtime_mods_content_pending()) gu_content_init();
+    extern void forge_finish_staging(void);
+    forge_finish_staging();
+    runtime_mods_visit_loaded(rm_shader_load);
     if(network_backend()==1) { void emsync_init(void); hitsync_init(); emsync_init(); }
     { void equipcheck_init(void); equipcheck_init(); }
     if(network_backend()==1) ldn_friends_start();
@@ -126,7 +148,11 @@ static void boot(const char *root) {
     inflate_init();  // (zlib's inflate_fast as host code, for loading: runtime/hle/inflate.c)
     fastload_init();  // (shorter transitions when not in a network session: runtime/hle/fastload.c)
     quickhunt_init();  // touch layout town-presence timestamp only
+    { void native_roar_vibration_init(void); native_roar_vibration_init(); }
     camjit_init();  // (FSR: the main camera and its jitter: runtime/hle/camera_jitter.c)
+    extern void partmodel_init(void), poslock_init(void);
+    partmodel_init();
+    poslock_init();
     mousecam_init();  // (mouse look on the hunt camera's angles: runtime/hle/mousecam.c)
     { void quest_flow_trace_init(void); quest_flow_trace_init(); }
     { void bow_reticle_init(void); bow_reticle_init(); }  // (the bow's native direction guide while charging)

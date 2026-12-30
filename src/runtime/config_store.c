@@ -18,6 +18,13 @@
 #endif
 
 static Config saved, startup;
+static SDL_AtomicInt live_monster_attack_vibration = {1}, live_monster_roar_vibration = {0};
+static SDL_AtomicInt live_vibration_strength = {100};
+static SDL_AtomicInt live_touch_vibration_strength = {100};
+static SDL_AtomicInt live_monster_vibration_strength = {100};
+static SDL_AtomicInt live_weapon_vibration_strength = {100};
+static SDL_AtomicInt live_weapon_extra_vibration = {1};
+static SDL_AtomicInt live_vibration_to_gamepad = {0};
 static SDL_AtomicInt live_touch_floating;
 static SDL_AtomicInt preset_behavior_active, preset_combo_window, preset_floating, preset_simultaneous,
                      preset_auto_run, preset_button_camera, preset_lock_on, preset_persistent_lock_on,
@@ -66,6 +73,9 @@ static SDL_AtomicInt live_mouse_y, live_mouse_invert, live_mouse_smooth, live_mo
 // [Multiplayer]
 static SDL_AtomicInt live_autokick, live_clean570;
 static SDL_AtomicInt live_lagcomp, live_allow_live_join = {1};
+static SDL_AtomicInt camera_speed747, deadzone747[2], smoothing747, forge_scale747, forge_key747;
+static SDL_SpinLock controller_lock747;
+static char controller747[160];
 static SDL_AtomicInt live_pad[PAD_ACTIONS][PAD_SLOTS];
 static void set_float(SDL_AtomicInt *slot, float value) {
     int bits; _Static_assert(sizeof bits == sizeof value, "32-bit float settings");
@@ -85,6 +95,7 @@ static char live_combo_order[TOUCH_LAYOUT_PROFILES][TOUCH_COMBOS][32];
 static char live_touch_combo_name[TOUCH_COMBOS][TOUCH_COMBO_NAME_MAX];
 // A save updates changed hot fields only. Saving the volume must not silently
 // remove an unchanged FOV/FPS override supplied by the development environment.
+static SDL_AtomicInt normal_gyro, normal_gyro_x, normal_gyro_y, normal_gyro_gain, camera_tap_l;
 static SDL_AtomicInt point611,gyro611,gain611,reverse613,reverseY614,volume614[2],presetY614,presetVol614[2];
 // A zero packed value inherits global settings for layouts predating fix612.
 static SDL_AtomicInt preset612;
@@ -100,6 +111,9 @@ void config_toggle_gyro615(void){
     int packed=active612();
     if(packed)SDL_SetAtomicInt(&preset612,packed^2);
     else SDL_SetAtomicInt(&gyro611,!SDL_GetAtomicInt(&gyro611));
+}
+void config_toggle_normal_gyro(void) {
+    SDL_SetAtomicInt(&normal_gyro, !SDL_GetAtomicInt(&normal_gyro));
 }
 int config_reverse_y614(void){int v=active612();return v?SDL_GetAtomicInt(&presetY614):SDL_GetAtomicInt(&reverseY614);}
 int config_volume614(int index){
@@ -128,6 +142,15 @@ static void publish_live(const Config *c, bool all) {
     if (all || c->menu_mouse != saved.menu_mouse) SDL_SetAtomicInt(&live_menu_mouse, c->menu_mouse);
     if (all || c->mouse_input != saved.mouse_input) SDL_SetAtomicInt(&live_mouse_input, c->mouse_input);
     if (all || c->draw_distance != saved.draw_distance) set_float(&live_draw, c->draw_distance);
+    SDL_SetAtomicInt(&camera_speed747, c->camera_key_speed);
+    SDL_SetAtomicInt(&smoothing747, c->stick_camera_smoothing);
+    SDL_SetAtomicInt(&deadzone747[0], c->stick_deadzone[0]);
+    SDL_SetAtomicInt(&deadzone747[1], c->stick_deadzone[1]);
+    SDL_SetAtomicInt(&forge_scale747, c->forge_scale);
+    SDL_SetAtomicInt(&forge_key747, SDL_GetScancodeFromName(c->forge_key));
+    SDL_LockSpinlock(&controller_lock747);
+    SDL_strlcpy(controller747, c->controller747, sizeof controller747);
+    SDL_UnlockSpinlock(&controller_lock747);
     if (all || c->fxaa != saved.fxaa) SDL_SetAtomicInt(&live_fxaa, c->fxaa);
     if (all || c->msaa != saved.msaa) SDL_SetAtomicInt(&live_msaa, c->msaa);
     if (all || c->vsync != saved.vsync) SDL_SetAtomicInt(&live_vsync, c->vsync);
@@ -206,12 +229,23 @@ static void publish_live(const Config *c, bool all) {
     }
     SDL_UnlockSpinlock(&live_touch_name_lock);
     if (all || c->lock_on != saved.lock_on) SDL_SetAtomicInt(&live_lock_on, c->lock_on);
-    if (all || c->persistent_lock_on != saved.persistent_lock_on)
-        SDL_SetAtomicInt(&live_persistent_lock_on, c->persistent_lock_on);
+    if (all || c->normal_gyro != saved.normal_gyro) SDL_SetAtomicInt(&normal_gyro, c->normal_gyro);
+    SDL_SetAtomicInt(&normal_gyro_x, c->normal_gyro_x);
+    SDL_SetAtomicInt(&normal_gyro_y, c->normal_gyro_y);
+    set_float(&normal_gyro_gain, c->normal_gyro_gain);
+    SDL_SetAtomicInt(&camera_tap_l, c->camera_tap_l);
     if (all || c->touch_camera != saved.touch_camera) set_float(&live_touch_cam, c->touch_camera);
     if (all || c->touch_opacity != saved.touch_opacity) set_float(&live_touch_opacity, c->touch_opacity);
     if (all || c->touch_vibration != saved.touch_vibration) SDL_SetAtomicInt(&live_touch_vibration, c->touch_vibration);
+    if (all || c->monster_roar_vibration != saved.monster_roar_vibration) SDL_SetAtomicInt(&live_monster_roar_vibration, c->monster_roar_vibration);
     if (all || c->phone_rumble != saved.phone_rumble) SDL_SetAtomicInt(&live_phone_rumble, c->phone_rumble);
+    if (all || c->vibration_strength != saved.vibration_strength) SDL_SetAtomicInt(&live_vibration_strength, c->vibration_strength);
+    if (all || c->touch_vibration_strength != saved.touch_vibration_strength) SDL_SetAtomicInt(&live_touch_vibration_strength, c->touch_vibration_strength);
+    if (all || c->monster_vibration_strength != saved.monster_vibration_strength) SDL_SetAtomicInt(&live_monster_vibration_strength, c->monster_vibration_strength);
+    if (all || c->weapon_vibration_strength != saved.weapon_vibration_strength) SDL_SetAtomicInt(&live_weapon_vibration_strength, c->weapon_vibration_strength);
+    if (all || c->monster_attack_vibration != saved.monster_attack_vibration) SDL_SetAtomicInt(&live_monster_attack_vibration, c->monster_attack_vibration);
+    if (all || c->weapon_extra_vibration != saved.weapon_extra_vibration) SDL_SetAtomicInt(&live_weapon_extra_vibration, c->weapon_extra_vibration);
+    if (all || c->vibration_to_gamepad != saved.vibration_to_gamepad) SDL_SetAtomicInt(&live_vibration_to_gamepad, c->vibration_to_gamepad);
     if (all || c->show_stats != saved.show_stats) SDL_SetAtomicInt(&live_show_stats, c->show_stats);
     if (all || c->pause_background != saved.pause_background) SDL_SetAtomicInt(&live_pause_bg, c->pause_background);
     if (all || c->shadows != saved.shadows) SDL_SetAtomicInt(&live_shadows, c->shadows);
@@ -323,7 +357,17 @@ int config_live_mouse_capture(void) { return SDL_GetAtomicInt(&live_mouse_captur
 int config_live_menu_mouse(void) { return SDL_GetAtomicInt(&live_menu_mouse); }
 int config_live_mouse_input(void) { return SDL_GetAtomicInt(&live_mouse_input); }
 float config_live_draw_distance(void) { return get_float(&live_draw); }
-int config_live_fxaa(void) { return 0; }
+int config_live_fxaa(void) { return !runtime_low_end && SDL_GetAtomicInt(&live_fxaa); }
+int config_live_camera_key_speed(void) { return SDL_GetAtomicInt(&camera_speed747); }
+int config_live_stick_deadzone(int index) { return SDL_GetAtomicInt(&deadzone747[index]); }
+int config_live_stick_camera_smoothing(void) { return SDL_GetAtomicInt(&smoothing747); }
+int config_live_forge_scale(void) { int value = SDL_GetAtomicInt(&forge_scale747); return value ? value : 100; }
+int config_live_forge_key(void) { return SDL_GetAtomicInt(&forge_key747); }
+void config_live_controller747(char *out, unsigned size) {
+    SDL_LockSpinlock(&controller_lock747);
+    SDL_strlcpy(out, controller747, size);
+    SDL_UnlockSpinlock(&controller_lock747);
+}
 int config_live_msaa(void) { return 1; }
 int config_live_vsync(void) { return SDL_GetAtomicInt(&live_vsync); }
 int config_live_vk_display_timing(void) { return SDL_GetAtomicInt(&live_vk_display_timing); }
@@ -342,7 +386,7 @@ int config_second_display_take_request(void) { return SDL_SetAtomicInt(&second_d
 int config_live_combo_window(void) { return SDL_GetAtomicInt(&preset_behavior_active) ? SDL_GetAtomicInt(&preset_combo_window) : SDL_GetAtomicInt(&live_combo); }
 int config_live_chat_key(void) { return SDL_GetAtomicInt(&live_chat_key); }
 int config_live_pause_key(void) { return SDL_GetAtomicInt(&live_pause_key); }
-int config_live_fxaa_mode(void) { return 0; }
+int config_live_fxaa_mode(void) { return SDL_GetAtomicInt(&live_fxaa_mode); }
 int config_live_smooth_gradients(void) { return SDL_GetAtomicInt(&live_smooth); }
 int config_live_aniso(void) { return SDL_GetAtomicInt(&live_aniso); }
 void config_set_live_aniso(int af) {
@@ -368,7 +412,7 @@ float config_live_hdr_highlight_saturation(void) { return get_float(&live_hdr_hi
 float config_live_hdr_flare(void) { return get_float(&live_hdr_flare); }
 float config_live_hdr_bloom(void) { return get_float(&live_hdr_bloom); }
 int config_live_village_in_hub(void) { return SDL_GetAtomicInt(&live_village); }
-int config_live_quest_hold_send(void) { return SDL_GetAtomicInt(&live_hold_send); }
+int config_live_quest_hold_send(void) { return 1; }
 int config_live_ldn_port(void) { return SDL_GetAtomicInt(&live_ldn_port); }
 int config_live_sync_small_monsters(void) { return SDL_GetAtomicInt(&live_sync_zako); }
 int config_live_allow_live_join(void) { return SDL_GetAtomicInt(&live_allow_live_join); }
@@ -440,7 +484,11 @@ int config_live_touch_auto_r(void) { return SDL_GetAtomicInt(&preset_behavior_ac
 int config_live_touch_button_camera(void) { return SDL_GetAtomicInt(&preset_behavior_active) ? SDL_GetAtomicInt(&preset_button_camera) : SDL_GetAtomicInt(&live_touch_button_camera); }
 int config_live_touch_floating(void) { return SDL_GetAtomicInt(&preset_behavior_active) ? SDL_GetAtomicInt(&preset_floating) : SDL_GetAtomicInt(&live_touch_floating); }
 int config_live_lock_on(void) { return SDL_GetAtomicInt(&preset_behavior_active) ? SDL_GetAtomicInt(&preset_lock_on) : SDL_GetAtomicInt(&live_lock_on); }
-int config_live_persistent_lock_on(void) { return SDL_GetAtomicInt(&preset_behavior_active) ? SDL_GetAtomicInt(&preset_persistent_lock_on) : SDL_GetAtomicInt(&live_persistent_lock_on); }
+int config_normal_gyro(void) { return SDL_GetAtomicInt(&normal_gyro); }
+int config_normal_gyro_x(void) { return SDL_GetAtomicInt(&normal_gyro_x); }
+int config_normal_gyro_y(void) { return SDL_GetAtomicInt(&normal_gyro_y); }
+float config_normal_gyro_gain(void) { return get_float(&normal_gyro_gain); }
+int config_camera_tap_l(void) { return SDL_GetAtomicInt(&camera_tap_l); }
 int config_live_touch_show(int button) { return SDL_GetAtomicInt(&live_touch_show[button]); }
 void config_toggle_touch_dpad(void) {
     int before;
@@ -512,6 +560,14 @@ float config_live_touch_camera(void) { return SDL_GetAtomicInt(&preset_behavior_
 float config_live_touch_opacity(void) { return get_float(&live_touch_opacity); }
 int config_live_touch_vibration(void) { return SDL_GetAtomicInt(&live_touch_vibration); }
 int config_live_phone_rumble(void) { return SDL_GetAtomicInt(&live_phone_rumble); }
+int config_live_vibration_strength(void) { return SDL_GetAtomicInt(&live_vibration_strength); }
+int config_live_touch_vibration_strength(void) { return SDL_GetAtomicInt(&live_touch_vibration_strength); }
+int config_live_monster_vibration_strength(void) { return SDL_GetAtomicInt(&live_monster_vibration_strength); }
+int config_live_weapon_vibration_strength(void) { return SDL_GetAtomicInt(&live_weapon_vibration_strength); }
+int config_live_monster_attack_vibration(void) { return SDL_GetAtomicInt(&live_monster_attack_vibration); }
+int config_live_monster_roar_vibration(void) { return SDL_GetAtomicInt(&live_monster_roar_vibration); }
+int config_live_weapon_extra_vibration(void) { return SDL_GetAtomicInt(&live_weapon_extra_vibration); }
+int config_live_vibration_to_gamepad(void) { return SDL_GetAtomicInt(&live_vibration_to_gamepad); }
 int config_live_show_stats(void) { return SDL_GetAtomicInt(&live_show_stats); }
 int config_live_pause_background(void) { return SDL_GetAtomicInt(&live_pause_bg); }
 int config_live_shadows(void) { return SDL_GetAtomicInt(&live_shadows); }
@@ -519,7 +575,7 @@ int config_grass_draw(void) { return SDL_GetAtomicInt(&grass_switch); }
 int config_live_bloom(void) { return SDL_GetAtomicInt(&live_bloom); }
 int config_live_reverb(void) { return SDL_GetAtomicInt(&live_reverb); }
 int config_live_speech_chat(void) { return SDL_GetAtomicInt(&live_speech_chat); }
-int config_live_simple_touch_enabled(int mode) { return mode >= 0 && mode < 4 ? SDL_GetAtomicInt(&live_simple_touch_enabled[mode]) : 0; }
+int config_live_simple_touch_enabled(int mode) { (void)mode; return 0; }
 int config_live_simple_touch_delay(int mode) { return mode >= 0 && mode < 4 ? SDL_GetAtomicInt(&live_simple_touch_delay[mode]) : 30; }
 int config_live_simple_touch_distance(int mode) { return mode >= 0 && mode < 4 ? SDL_GetAtomicInt(&live_simple_touch_distance[mode]) : 2; }
 int config_live_effects(void) { return SDL_GetAtomicInt(&live_effects); }

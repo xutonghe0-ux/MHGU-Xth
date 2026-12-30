@@ -88,35 +88,22 @@ public class LicensesActivity extends Activity {
 
     private String allTexts() {
         StringBuilder all = new StringBuilder(zh ? "以下为本应用所用组件的许可证原文，保留原始语言以确保法律条款完整。\n\n" : "");
-        appendLicenseDirectory("licenses", all);
-        return all.toString();
-    }
-    private void appendLicenseDirectory(String directory, StringBuilder all) {
         try {
-            String[] names = getAssets().list(directory);
-            if (names == null) return;
+            String[] names = getAssets().list("licenses");
             Arrays.sort(names);
             for (String name : names) {
-                String path = directory + "/" + name;
-                String[] children = getAssets().list(path);
-                if (children != null && children.length > 0) {
-                    appendLicenseDirectory(path, all);
-                    continue;
-                }
-                all.append("======== ").append(path).append(" ========\n\n");
-                try (InputStream in = getAssets().open(path)) {
+                all.append("======== ").append(name).append(" ========\n\n");
+                try (InputStream in = getAssets().open("licenses/" + name)) {
                     ByteArrayOutputStream text = new ByteArrayOutputStream();
                     byte[] buf = new byte[1 << 16];
                     int n;
                     while ((n = in.read(buf)) > 0) text.write(buf, 0, n);
                     all.append(text.toString("UTF-8")).append("\n\n");
-                } catch (Exception e) {
-                    all.append("Could not read license: ").append(path).append("\n");
                 }
             }
         } catch (Exception e) {
-            all.append("Could not list licenses: ").append(directory).append("\n");
+            all.append(zh ? "无法读取许可证：" : es ? "No se pudieron leer las licencias: " : "Could not read licenses: ").append(e);
         }
+        return all.toString();
     }
-
 }

@@ -120,6 +120,8 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal);  // submit (with bin
 // Transient GPU-visible memory that lives until the submission it was allocated for completes.
 typedef struct { VkBuffer buf; uint64_t off; void *ptr; } VkSpan;
 VkSpan vk_transient(uint64_t size, uint64_t align);
+VkSpan vk_staging(uint64_t size, uint64_t align);
+VkSpan vk_staging_copy(const void *data, uint64_t size, uint64_t align);
 VkSpan vk_transient_copy(const void *data, uint64_t size, uint64_t align);
 VkSpan vk_readback(uint64_t size);  // host-cached GPU -> CPU staging (read right after the copy completes)
 VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout);
@@ -234,7 +236,7 @@ const char *vk_cache_path642(const char *leaf);
 void vk_scene_cache_save642(void);
 
 TexBackend *vk_lsfg_record(TexBackend *src,bool hdr,TexBackend **current);
-void vk_lsfg_presented(bool generated);
+void vk_count_interpolation_present(bool generated);
 uint64_t vk_lsfg_interval(void);
 void vk_lsfg_mark_used(void);
 void vk_external_compute_forget_state(void);

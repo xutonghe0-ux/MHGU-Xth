@@ -174,8 +174,14 @@ TexBackend *vk_lsfg_record(TexBackend *src,bool hdr,TexBackend **current) {
 }
 void vk_lsfg_mark_used(void){if(ls.chain)ls.last_seq=vk_pending_seq();}
 uint64_t vk_lsfg_interval(void){return xth_lsfg_period647(config_live_fps());}
-void vk_lsfg_presented(bool generated) {
+// Count completed presentation submissions on both synchronous and async paths.
+static _Atomic uint64_t submitted720;
+uint64_t vk_interpolation_submitted_frames(void){
+    return atomic_load_explicit(&submitted720,memory_order_relaxed);
+}
+void vk_count_interpolation_present(bool generated) {
     if(!config_live_lsfg())return;
+    atomic_fetch_add_explicit(&submitted720,1,memory_order_relaxed);
     if(generated)ls.extra++;else ls.real++;
     uint64_t now=plat_now_ns();if(!ls.sample_t)ls.sample_t=now;
     if(now-ls.sample_t>=1000000000ull) {

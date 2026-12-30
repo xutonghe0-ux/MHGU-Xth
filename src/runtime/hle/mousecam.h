@@ -54,3 +54,4 @@ void point611_add(uint32_t h,float u,float v);
 void gyro611_add(uint32_t h,float yaw,float pitch);
 
 int weapon_charge615(void);
+int weapon_feedback672(int active);

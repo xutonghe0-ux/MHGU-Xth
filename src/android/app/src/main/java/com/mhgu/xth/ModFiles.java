@@ -142,12 +142,10 @@ final class ModFiles {
         return dot < 0 ? "" : name.substring(dot).toLowerCase(Locale.ROOT);
     }
 
-    // Junrar's additional UnRAR restriction is excluded from this GPL public edition.
     private static List<String> rarRoots(File rar) throws IOException {
-        throw new IOException("RAR is not included in the public build. Extract it externally and import the folder or use ZIP.");
+        throw new Problem(Reason.UNSUPPORTED_RAR);
     }
 
-    /** Keep Unicode names within ModEntry.name's 127 UTF-8 bytes. Hash changes to avoid name collisions. */
     static String safeName(String original) {
         String clean = original.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_").trim();
         clean = clean.replaceAll("[. ]+$", "");
@@ -263,7 +261,7 @@ final class ModFiles {
     }
 
     private static void unpackRar(File source, String selected, File stage, Copier copier) throws IOException {
-        throw new IOException("RAR is not included in the public build. Extract it externally and import the folder or use ZIP.");
+        throw new Problem(Reason.UNSUPPORTED_RAR);
     }
 
     private static List<String> normalizedRoots(Set<String> found) throws Problem {

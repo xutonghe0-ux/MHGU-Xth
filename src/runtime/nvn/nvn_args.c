@@ -37,3 +37,7 @@ void nvn_args(Cpu *c, const char *sig, NvnArgs *a) {
     }
     for (int i = nx; i < 16; i++) a->x[i] = 0;
 }
+
+void rm_render_nvn_args_bridge(void *cpu, const char *sig, void *out) {
+    nvn_args((Cpu *)cpu, sig, (NvnArgs *)out);
+}

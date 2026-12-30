@@ -31,6 +31,8 @@ typedef struct {
     uint16_t version;
     int n;
     Ent *e;
+    int *index;
+    unsigned mask, queries, capacity_hint;
 } Arc;
 
 static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
@@ -65,11 +67,47 @@ static bool arc_open(Arc *a, const char *path, bool table_only) {
     return true;
 }
 
-static void arc_free(Arc *a) { free(a->buf), free(a->e); }
+static void arc_free(Arc *a) { free(a->buf), free(a->e), free(a->index); }
 
 // An entry is its name and type: most archives hold several files of one name (a model, its material, its textures;
 // a sound bank and its requests)
+static unsigned entry_key753(const char *name, uint32_t type) {
+    unsigned h = type ^ 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p) h = (h ^ *p) * 16777619u;
+    return h;
+}
+static void entry_insert753(Arc *a, int ordinal) {
+    if (!a->index) return;
+    Ent *e = &a->e[ordinal];
+    unsigned k = entry_key753(e->name, e->type) & a->mask;
+    while (a->index[k]) {
+        Ent *old = &a->e[a->index[k] - 1];
+        if (old->type == e->type && !strcmp(old->name, e->name)) return;
+        k = (k + 1) & a->mask;
+    }
+    a->index[k] = ordinal + 1;
+}
 static Ent *arc_find(Arc *a, const char *name, uint32_t type) {
+    // Only repeated lookups justify the allocation. Capacity also covers append-only merge results.
+    if (a->n >= 32 && a->queries < 8 && ++a->queries == 8) {
+        unsigned capacity = 64;
+        unsigned limit = a->capacity_hint ? a->capacity_hint : (unsigned)a->n;
+        while (capacity < 2u * limit) capacity *= 2;
+        a->index = calloc(capacity, sizeof *a->index);
+        if (a->index) {
+            a->mask = capacity - 1;
+            for (int i = 0; i < a->n; ++i) entry_insert753(a, i);
+        }
+    }
+    if (a->index) {
+        unsigned k = entry_key753(name, type) & a->mask;
+        while (a->index[k]) {
+            Ent *e = &a->e[a->index[k] - 1];
+            if (e->type == type && !strcmp(e->name, name)) return e;
+            k = (k + 1) & a->mask;
+        }
+        return NULL;
+    }
     for (int i = 0; i < a->n; i++)
         if (a->e[i].type == type && !strcmp(a->e[i].name, name)) return &a->e[i];
     return NULL;
@@ -97,6 +135,7 @@ bool arc_partial(const char *orig, const char *mod) {
         for (int i = 0; i < o.n; i++) {
             if (arc_find(&m, o.e[i].name, o.e[i].type)) shared++;
             else lacks++;
+            if (shared && lacks) break; // Boolean result is already decided; remaining table lookups add no information.
         }
     arc_free(&o), arc_free(&m);
     return shared && lacks;
@@ -114,6 +153,7 @@ bool arc_merge(const char *orig, const char *prev, const char *mod, char *out, s
     Arc o = {0}, p = {0}, m = {0};
     bool ok = false;
     Ent *res = NULL;
+    Arc result = {0};
     uint8_t *img = NULL;
     if (!arc_open(&o, orig, false) || !arc_open(&p, prev, false) || !arc_open(&m, mod, false)) goto done;
     if (o.version != p.version || o.version != m.version) goto done;
@@ -122,12 +162,12 @@ bool arc_merge(const char *orig, const char *prev, const char *mod, char *out, s
     int n = p.n, changed = 0;
     if (!res) goto done;
     memcpy(res, p.e, sizeof *res * (size_t)p.n);
+    result.e = res; result.n = n;
+    result.capacity_hint = (unsigned)p.n + (unsigned)m.n + 1;
     for (int i = 0; i < m.n; i++) {
         Ent *base = arc_find(&o, m.e[i].name, m.e[i].type);
         if (base && same(base, &m.e[i])) continue;  // (as the game's: not this mod's change)
-        Ent *r = NULL;
-        for (int k = 0; k < n && !r; k++)
-            if (res[k].type == m.e[i].type && !strcmp(res[k].name, m.e[i].name)) r = &res[k];
+        Ent *r = arc_find(&result, m.e[i].name, m.e[i].type);
         if (r && base && !same(base, r) && !same(r, &m.e[i]))  // (an earlier mod changed it as well)
             LOG("[mods] %s changes %s, which an earlier mod changed too: this one is used. The order the mods "
                 "load in (alphabetical) can be set in mods/load_order.txt\n", mod, m.e[i].name);
@@ -139,6 +179,7 @@ bool arc_merge(const char *orig, const char *prev, const char *mod, char *out, s
             r = &res[n++];
         }
         *r = m.e[i];
+        if (result.n != n) { result.n = n; entry_insert753(&result, n - 1); }
         changed++;
     }
     if (cached) { ok = true; goto done; }
@@ -160,15 +201,22 @@ bool arc_merge(const char *orig, const char *prev, const char *mod, char *out, s
     mkdir("cache", 0755);
     mkdir("cache/arcmerge", 0755);
     char tmp[1200];
-    snprintf(tmp, sizeof tmp, "%s.tmp", out);
+    snprintf(tmp, sizeof tmp, "%s.%lu.tmp", out, plat_process_id());
     FILE *f = fopen(tmp, "wb");
     if (!f) goto done;
     ok = fwrite(img, 1, (size_t)total, f) == (size_t)total;
     ok = fclose(f) == 0 && ok;
-    if (ok) ok = rename(tmp, out) == 0;
+    if (ok) {
+        ok = false;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            if (rename(tmp, out) == 0) { ok = true; break; }
+            if (attempt < 3) plat_sleep_until_ns(plat_now_ns() + 20000000ull);
+        }
+    }
     if (!ok) remove(tmp);
     else LOG("[romfs] archives merged: %s <- %d entries changed by %s\n", prev, changed, mod);
 done:
+    free(result.index);
     free(res), free(img);
     arc_free(&o), arc_free(&p), arc_free(&m);
     return ok;

@@ -31,3 +31,11 @@ extern __thread uint32_t g_ip_last;     // the last one it interpreted (stays se
 extern __thread Cpu *g_ip_cpu;          // its registers
 // (runtime/forge.c) size 0: not known; write: 1 / 0 / -1 unknown. Only a plugin's pc is reported.
 void forge_guest_fault(uint32_t pc, uint32_t addr, int size, int write, const char *why);
+
+#include "mod_native_scoped.h"
+typedef struct {
+    uint32_t base, text, count;
+    uint64_t pages;
+    RmScopedReadV1 items[RM_SCOPE_VIEWS];
+} InterpViews;
+extern __thread const InterpViews *g_interp_views;

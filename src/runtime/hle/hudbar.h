@@ -8,7 +8,7 @@
 #include "input.h"
 
 struct Cpu;
-typedef struct {uint16_t id,count;int shell;} AmmoSlot617;
+typedef struct {uint16_t id,count;int shell; uint8_t loaded, internal, siege;} AmmoSlot617;
 int hudbar_ammo617(AmmoSlot617 out[3]);
 
 typedef struct {
@@ -57,6 +57,7 @@ bool hudbar_run_interrupt_active(void);                  // suppress running R u
 void hudbar_debug_dump(void);                             // control file: log the live snapshot to log.txt
 
 // UI requests are consumed on the local game thread, without L input.
+bool hudbar_siege_active669(uint32_t hunter);
 bool hudbar_ammo_step619(int direction);
 void hudbar_ammo_reload619(void);
 

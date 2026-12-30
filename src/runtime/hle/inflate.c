@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "../hle.h"
+#include "load_ops754.h"
 
 #define FN_INFLATE_FAST 0x1422ce8u  // (z_stream *strm, unsigned start: avail_out when inflate() was entered)
 #define FN_ADLER32      0x1422774u  // (adler, buf, len) -> adler
@@ -164,17 +165,8 @@ static void inflate_fast(uint32_t strm, unsigned start) {
                         if (len > 1) *out++ = *from++;
                     }
                 } else {
-                    from = out - dist;  // copy direct from output
-                    do {  // minimum length is three
-                        *out++ = *from++;
-                        *out++ = *from++;
-                        *out++ = *from++;
-                        len -= 3;
-                    } while (len > 2);
-                    if (len) {
-                        *out++ = *from++;
-                        if (len > 1) *out++ = *from++;
-                    }
+                    inflate_match754(out, dist, len);
+                    out += len;
                 }
             } else if ((op & 64) == 0) {  // 2nd level distance code
                 here = dcode[here.val + (hold & ((1u << op) - 1))];
@@ -213,17 +205,7 @@ static void inflate_fast(uint32_t strm, unsigned start) {
 // zlib's adler32: the same value for any input (as zlib, the running value's halves are taken as below 65521)
 static uint32_t adler32(uint32_t adler, uint32_t buf, uint32_t len) {
     if (!buf) return 1;
-    uint32_t a = adler & 0xffff, b = adler >> 16;
-    const uint8_t *p = G2H(buf);
-    while (len) {
-        uint32_t n = len < 5552 ? len : 5552;  // (zlib's NMAX: b can't overflow before the reduction)
-        len -= n;
-        for (; n >= 16; n -= 16, p += 16)
-            for (int i = 0; i < 16; i++) a += p[i], b += a;
-        while (n--) a += *p++, b += a;
-        a %= 65521, b %= 65521;
-    }
-    return b << 16 | a;
+    return adler_bytes754(adler, G2H(buf), len);
 }
 
 static void hook(Cpu *c) { inflate_fast(c->r[0], c->r[1]); }

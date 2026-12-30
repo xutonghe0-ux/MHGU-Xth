@@ -371,3 +371,8 @@ void input_view_apply(void) {
     g_hooked = true;
     LOG("[actions] translators hooked\n");
 }
+
+unsigned input_view_camera_keys(void) {
+    if (!g_on) return 0;
+    return (unsigned)((g_snap.hold[g_var] | g_snap.pulse[g_var]) >> ACT_CAM_LEFT) & 0xfu;
+}

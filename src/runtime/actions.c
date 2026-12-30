@@ -45,6 +45,10 @@ typedef struct {
 #define FB1(a) {a, -1, -1}
 #define FB2(a, b) {a, b, -1}
 static const ActDef defs[ACT_COUNT] = {
+    [ACT_CAM_LEFT] = {"CameraLeft", ACT_VIEW_MB1, ROLE_VIRTUAL, 0, -1, NOFB, "Camera left", ""},
+    [ACT_CAM_RIGHT] = {"CameraRight", ACT_VIEW_MB1, ROLE_VIRTUAL, 0, -1, NOFB, "Camera right", ""},
+    [ACT_CAM_UP] = {"CameraUp", ACT_VIEW_MB1, ROLE_VIRTUAL, 0, -1, NOFB, "Camera up", ""},
+    [ACT_CAM_DOWN] = {"CameraDown", ACT_VIEW_MB1, ROLE_VIRTUAL, 0, -1, NOFB, "Camera down", ""},
     // a hunt
     [ACT_DODGE] = {"Dodge", ACT_VIEW_MB1, S_B, 0, S_B, NOFB, "Dodge / roll (B)",
                    "weapon B-actions (Lance, Switch Axe, Insect Glaive, bowguns, Prowler)"},

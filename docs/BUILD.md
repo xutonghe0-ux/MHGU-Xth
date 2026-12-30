@@ -2,6 +2,7 @@
 
 ## 工具
 
+- Rust 与 `armv7a-none-eabi` 目标（`rustup target add armv7a-none-eabi`）。可用 XTH_CARGO 指定 Cargo。
 - Python 3.13 或更新版本。
 - Android SDK Platform 35、Build Tools 35.0.0、JDK 17。
 - Android NDK r26d、CMake 3.22 或更新版本、Ninja。

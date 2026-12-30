@@ -90,6 +90,7 @@ static void sample_hold576(uint32_t pl){
     }
 }
 
+#include "warning692.inc"
 static _Atomic unsigned trace_left573;
 void trace_y573(void) { atomic_store(&trace_left573, 40); }
 void combowin_begin(uint32_t pl) {
@@ -104,6 +105,7 @@ void combowin_begin(uint32_t pl) {
     atomic_store(&xa_sample604,(tick604<<2)|(xa604==PAD_XA?3u:xa604?1u:0u));
     uint32_t sys = LD32(G_SYSTEM);
     float step = sys ? LDF(sys + 0x68) : 0.0f;
+    warning_sample692(pl,step);
     uint16_t held = LD16(pl + PL_HELD);
     unsigned left=atomic_load(&trace_left573);
     if(left && atomic_compare_exchange_strong(&trace_left573,&left,left-1)){

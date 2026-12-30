@@ -28,6 +28,7 @@
 // Confirm once a clicked cell is selected.
 //
 // MHGU_MENUPTR_PROBE=1 logs every cursor that changes, with its call.
+#include "reward_receipt.h"
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -204,6 +205,8 @@ static char g_learned_path[1200];
 #define CALL_MIX_POPUP_VISIBLE 0x38d608u  // the update's vfunc call; two tail calls preserve this return address
 static _Atomic bool download585;
 static const MenuGeom builtin[] = {
+    // Online Hub quest board. The other cursor in this update is for the detail pages.
+    {.lr=0x980040u,.x=708,.y=149,.w=618,.h=88,.dy=102,.cols=1,.count=4,.builtin=true},
     {.lr=0x98cde4,.x=892,.y=99,.w=364,.h=36,.dy=36,.cols=1,.builtin=true},
     {.lr=0x92e478,.x=878,.y=100,.w=382,.h=36,.dy=36,.cols=1,.builtin=true},
     {.lr=0x92de9c,.x=866,.y=52,.w=366,.h=44,.dy=48,.cols=1,.builtin=true},
@@ -647,7 +650,9 @@ void keeper470_adjust(int row,int direction){
 bool keeper468_quantity(void){return menu_recent(&quantity468,plat_now_ns());}
 uint32_t keeper466_cursor(void){return atomic_load(&keeperPage466);}
 void cannon465_seen(void){atomic_store(&cannon465,plat_now_ns());}
+extern bool expedition_layout704(void);
 int quest428_mode(void) {
+    if(expedition_layout704())return 24;
     if(palico_active527() && !menuptr_choice513())return 26;
     if(counter461_active()){
         uint64_t p=atomic_load(&q428_prompt);
@@ -960,6 +965,17 @@ bool menuptr_outside494(float x,float y){
 }
 static uint32_t point494_lr;
 static uint64_t point494_seen;
+uint64_t online_board_epoch715(void){
+    uint64_t now=plat_now_ns(),board=0;
+    pthread_mutex_lock(&g_cur_lock);
+    for(int i=0;i<MAX_CURSORS;i++){
+        const Cursor *c=&g_cursors[i];
+        if(!c->seen_ns || now-c->seen_ns>=150000000ull || c->cols!=1)continue;
+        if(c->lr==0x980040u && c->cells==4)board=c->appeared_ns;
+    }
+    pthread_mutex_unlock(&g_cur_lock);
+    return board;
+}
 void menuptr_focus_point494(float x,float y){
     pthread_mutex_lock(&g_cur_lock);
     uint64_t now=plat_now_ns(),latest=0;uint32_t chosen=0;
@@ -2104,6 +2120,18 @@ bool menuptr_style462(void){
     Cursor c;
     return pointer_menu(&c) && c.lr==0x74972c;
 }
+uint64_t settlement_epoch700(void) {
+    uint64_t now=plat_now_ns(), id=0;
+    pthread_mutex_lock(&g_cur_lock);
+    for(int i=0;i<MAX_CURSORS;i++){
+        const Cursor *c=&g_cursors[i];
+        if(c->lr==0x585cbc && c->cells==1 && c->cols==1 && c->pages==1 &&
+           c->seen_ns && now>=c->seen_ns && now-c->seen_ns<150000000ull)
+            id=c->appeared_ns;
+    }
+    pthread_mutex_unlock(&g_cur_lock);
+    return id;
+}
 bool menuptr_open(void) {
     Cursor c;
     return pointer_menu(&c) || menuptr_slider_open();  // (Skin Tone's slider: a pointer screen too)
@@ -2202,6 +2230,13 @@ void menuptr_hub_row509(float x,float y,float w,float h,float z){
 }
 int menuptr_hub_selected509(void){
     return plat_now_ns()-atomic_load(&hub_row509_seen)<250000000ull?atomic_load(&hub_row509):-1;
+}
+static _Atomic bool gender_cards701;
+void gender_frame701(bool active){atomic_store(&gender_cards701,active);}
+bool gender701(void){
+    Cursor c;
+    if(pointer_menu(&c) && c.lr==CALL_GENDER)return true;
+    return atomic_load(&gender_cards701);
 }
 bool menuptr_back507(void){
     Cursor c;
@@ -2505,6 +2540,23 @@ static void select_cell(int cell, bool pick_it, bool touch) {
     pthread_mutex_unlock(&g_cur_lock);
 }
 
+bool palico_three_pages711(void){
+    if(!palico_active527() || palico_color527() || menuptr_choice513())return false;
+    uint64_t now=plat_now_ns(),since=atomic_load(&palico_view_since527);
+    bool list=false,details=false,subpage=false;
+    pthread_mutex_lock(&g_cur_lock);
+    for(int i=0;i<MAX_CURSORS;i++){
+        const Cursor *cursor=&g_cursors[i];
+        if(!cursor->seen_ns || cursor->seen_ns<since || now-cursor->seen_ns>=150000000ull ||
+           cursor->cols!=1 || cursor->pages<2)continue;
+        if(cursor->lr==0x956784)details=true;
+        else if(cursor->lr==0x9567c0)subpage=true;
+        else if(cursor->lr>=0x946000 && cursor->lr<0x956700 && cursor->cells==6)list=true;
+    }
+    pthread_mutex_unlock(&g_cur_lock);
+    return list && details && subpage;
+}
+
 // Locate the live Palico cursor under this panel, independently of the other pane.
 uint32_t palico_hit527(float x,float y,int *cell,int *arrow){
     *cell=-1;*arrow=0;
@@ -2802,6 +2854,8 @@ static void meld_update524(Cpu *c){
     static int target=-1,previous=-1,attempts;
     static uint32_t previousItem,previousSlot;
     static bool collecting;
+    static RewardReceipt receipt;
+    int sent_talisman=-1;
     static uint64_t pending587;
     static uint64_t next;
     if(owner!=obj || !ready || (stage!=3 && stage!=4)){collecting=false;target=previous=-1;}
@@ -2812,7 +2866,7 @@ static void meld_update524(Cpu *c){
     if(request<0){collecting=false;target=previous=-1;}
     uint32_t g=LD32(0x1a3931cu),pad=g && !(g&3)?LD32(g):0;
     if(pad<0x08000000u || pad>=0xf0000000u || (pad&3)){
-        pending587=0;collecting=false;fnhook_call_original(c,0x8df3e8u);return;
+        pending587=0;collecting=false;reward_receipt_publish(&receipt);fnhook_call_original(c,0x8df3e8u);return;
     }
     uint32_t press=LD32(pad+0x6bfc),repeat=LD32(pad+0x6c34),key=0;
     if((press&0x60f0u) || (repeat&0xf0u)){pending587=0;collecting=false;target=previous=-1;}
@@ -2866,6 +2920,7 @@ static void meld_update524(Cpu *c){
                         key=col==cols-1?BIT_RIGHT:BIT_LEFT;attempts=1;
                     }else{
                         key=0x2000;previous=target;
+                        if(collecting)sent_talisman=target;
                         previousItem=LD32(obj+0x440+target*60);
                         previousSlot=LD32(obj+0x444+target*60);
                         target=-1;attempts=0;
@@ -2878,6 +2933,9 @@ static void meld_update524(Cpu *c){
     if(key){ST32(pad+0x6bfc,press|key);ST32(pad+0x6c34,repeat&~0xf0u);}
     fnhook_call_original(c,0x8df3e8u);
     if(key){ST32(pad+0x6bfc,press);ST32(pad+0x6c34,repeat);}
+    if(sent_talisman>=0 && LD32(obj+0x448+sent_talisman*60)==3)
+        reward_receipt_record(&receipt,(1u<<16)|REWARD_RECEIPT_TALISMAN,0);
+    if(!collecting)reward_receipt_publish(&receipt);
 }
 static void keeper_96006c(Cpu *c){atomic_store(&keeper465,plat_now_ns());fnhook_call_original(c,0x96006cu);}
 static void keeper_960754(Cpu *c){atomic_store(&keeper465,plat_now_ns());fnhook_call_original(c,0x960754u);}
@@ -2963,22 +3021,24 @@ static uint32_t collect480_key(int step){
     int cell=step/2;
     return cell==9 || cell==19?BIT_DOWN:cell<9 || cell>=20?BIT_RIGHT:BIT_LEFT;
 }
-static void keeper_9a3480(Cpu *c){
+static int trade_group=-1;
+static RewardReceipt trade_receipt;
+static void keeper_trade_update(Cpu *c){
     uint32_t obj=c->r[0],stage=LD32(obj+4)>>24;
     uint64_t now=plat_now_ns();
     atomic_store(&keeper465,now);
     atomic_store(&finish483_seen,stage<=5?now:0);
     bool ready=stage<=2;
     atomic_store(&collect480_seen,ready?now:0);
-    static int group=-1,step;
+    static int step;
     static uint32_t owner;
     static uint64_t next;
     int request=atomic_exchange(&collect480_request,0);
-    if(request<0 || !ready || (group>=0 && owner!=obj))group=-1;
-    if(request>0 && ready){group=request-1;step=stage==2?-1:stage==1?-3:-2;owner=obj;next=0;}
+    if(request<0 || !ready || (trade_group>=0 && owner!=obj))trade_group=-1;
+    if(request>0 && ready){reward_receipt_publish(&trade_receipt);trade_group=request-1;step=stage==2?-1:stage==1?-3:-2;owner=obj;next=0;}
     uint32_t press=LD32(obj+0x80),repeat=LD32(obj+0x84);
-    if((press&0x60f0u) || (repeat&0xf0u))group=-1;
-    if(group>=0 && g_present_count>=next){
+    if((press&0x60f0u) || (repeat&0xf0u))trade_group=-1;
+    if(trade_group>=0 && g_present_count>=next){
         uint32_t key;
         if(step==-3){
             // Return from pouch collection to its action menu.
@@ -2988,28 +3048,35 @@ static void keeper_9a3480(Cpu *c){
             ST32(obj+0x80,press);ST32(obj+0x84,repeat);return;
         }
         if(step==-2){
-            if(stage!=0){group=-1;fnhook_call_original(c,0x9a3480u);return;}
+            if(stage!=0){trade_group=-1;fnhook_call_original(c,0x9a3480u);return;}
             // Row 1 is Send to Item Box. Let the game open that destination.
             ST8(obj+0x185,1);ST32(obj+0x80,press|0x2000u);step=-1;
             next=g_present_count+4;
             fnhook_call_original(c,0x9a3480u);
             ST32(obj+0x80,press);ST32(obj+0x84,repeat);return;
         }
-        if(stage!=2){group=-1;fnhook_call_original(c,0x9a3480u);return;}
+        if(stage!=2){trade_group=-1;fnhook_call_original(c,0x9a3480u);return;}
         if(step<0){
             // Make an ordinary native step onto the top-left cell to refresh its preview.
-            ST8(obj+0x2ad,group*3);ST8(obj+0x2ac,1);
+            ST8(obj+0x2ad,trade_group*3);ST8(obj+0x2ac,1);
             key=BIT_LEFT;step=0;
         }else{
             key=collect480_key(step++);
-            if(step==59)group=-1;
+            if(step==59)trade_group=-1;
         }
         if(key==0x2000u)ST32(obj+0x80,press|key);
         else ST32(obj+0x84,repeat|key);
+        uint32_t slot=key==0x2000u?reward_trade_slot(LD8(obj+0x2ac),LD8(obj+0x2ad)):0;
+        uint32_t before=slot?LD32(slot):0;
         next=g_present_count+4;
         fnhook_call_original(c,0x9a3480u);
+        if(slot)reward_receipt_record(&trade_receipt,before,LD32(slot));
         ST32(obj+0x80,press);ST32(obj+0x84,repeat);
     }else fnhook_call_original(c,0x9a3480u);
+}
+static void keeper_9a3480(Cpu *c){
+    keeper_trade_update(c);
+    if(trade_group<0)reward_receipt_publish(&trade_receipt);
 }
 static void keeper_9a4b7c(Cpu *c){atomic_store(&keeper465,plat_now_ns());fnhook_call_original(c,0x9a4b7cu);}
 static void keeper_9a60dc(Cpu *c){uint32_t obj=c->r[0];atomic_store(&keeper465,plat_now_ns());fnhook_call_original(c,0x9a60dcu);atomic_store(&quantity468,((LD32(obj+4)>>16)&255)==1?plat_now_ns():0);}
@@ -3020,10 +3087,30 @@ static void equipment487_update(Cpu *c){
     atomic_store(&equipment487_seen,plat_now_ns());
     fnhook_call_original(c,0x926408u);
 }
+// After successful naming, both recruitment paths call 0x974d3c and
+// display message 11. The confirmation prompt and keyboard are earlier states.
+static _Atomic uint64_t recruit_result_seen;
+static _Atomic unsigned recruit_result_id;
+static bool recruit_result_state(uint16_t state) {
+    return state == 0x0202 || state == 0x0207;
+}
+unsigned recruit_result_epoch(void) {
+    if (!menu_recent(&recruit_result_seen, plat_now_ns())) return 0;
+    return atomic_load(&recruit_result_id);
+}
 static void recruit489_update(Cpu *c){
+    uint32_t obj = c->r[0];
+    uint64_t now = plat_now_ns();
+    if (recruit_result_state(LD16(obj + 4))) {
+        if (!menu_recent(&recruit_result_seen, now)) atomic_fetch_add(&recruit_result_id, 1);
+        atomic_store(&recruit_result_seen, now);
+    } else {
+        atomic_store(&recruit_result_seen, 0);
+    }
     atomic_store(&recruit489_seen,plat_now_ns());
     atomic_store(&keeper465,plat_now_ns());
     fnhook_call_original(c,0x96ecb0u);
+    if (!recruit_result_state(LD16(obj + 4))) atomic_store(&recruit_result_seen, 0);
 }
 static void instructor490_update(Cpu *c){
     atomic_store(&instructor490_seen,plat_now_ns());

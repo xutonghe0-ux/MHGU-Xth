@@ -1,5 +1,38 @@
 #pragma once
 #include <stdint.h>
+
+#define PALICO_SKILL_LIST 0x94a2a4u
+// Native 1280 x 720 coordinates, after the menu viewport transform.
+enum PalicoSkillPane { SKILL_OUTSIDE, SKILL_LIST, SKILL_INFO };
+static inline enum PalicoSkillPane palico_skill_pane(float x, float y) {
+    if (y >= 52 && y < 356 && x >= 28 && x < 404) return SKILL_LIST;
+    if (y >= 52 && y < 494 && x >= 466 && x < 850) return SKILL_INFO;
+    return SKILL_OUTSIDE;
+}
+
+static inline const char *palico_skill_key(enum PalicoSkillPane pane, int dir) {
+    if (!dir) return 0;
+    if (pane == SKILL_LIST) return dir < 0 ? "LEFT" : "RIGHT";
+    if (pane == SKILL_INFO) return dir < 0 ? "L" : "R";
+    return 0;
+}
+
+enum PalicoPagingPane { PALICO_PAGING_NONE, PALICO_PAGING_LIST, PALICO_PAGING_DETAILS, PALICO_PAGING_SUBPAGE };
+static inline enum PalicoPagingPane palico_paging_pane711(float x,float y){
+    if(x>=20 && x<410 && y>=49 && y<357)return PALICO_PAGING_LIST;
+    if(x<460 || x>=852 || y<49 || y>=495)return PALICO_PAGING_NONE;
+    return y<198?PALICO_PAGING_DETAILS:PALICO_PAGING_SUBPAGE;
+}
+static inline const char *palico_paging_key711(enum PalicoPagingPane pane,int direction){
+    if(!direction)return 0;
+    switch(pane){
+    case PALICO_PAGING_LIST:return direction<0?"LEFT":"RIGHT";
+    case PALICO_PAGING_DETAILS:return direction<0?"L":"R";
+    case PALICO_PAGING_SUBPAGE:return direction<0?"STICK_LEFT":"STICK_RIGHT";
+    default:return 0;
+    }
+}
+
 // Shared layouts used by Palico equip, register, rename, delete and apply-set screens.
 static inline int palico_role527(uint32_t lr){
     switch(lr){

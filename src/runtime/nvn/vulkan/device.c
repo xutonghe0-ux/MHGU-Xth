@@ -54,8 +54,8 @@ static VkResult present_call648(void *context,const XthPresentJob648 *job) {
 static VkResult present_collect648(int drain) {
     XthPresentResult648 r=xth_present_take648(&present_jobs648,drain);
     latency647.worker+=r.worker_ns;
-    for(uint64_t i=0;i<r.real;i++)vk_lsfg_presented(false);
-    for(uint64_t i=0;i<r.generated;i++)vk_lsfg_presented(true);
+    for(uint64_t i=0;i<r.real;i++)vk_count_interpolation_present(false);
+    for(uint64_t i=0;i<r.generated;i++)vk_count_interpolation_present(true);
     if(r.error)LOG("[Xth] present worker result %d\n",r.error);
     return r.error;
 }
@@ -1259,7 +1259,7 @@ static void frame_end(const char *shot_path, bool generated) {
         r=vkQueuePresentKHR(g_vk.queue,&pi);
     }
     latency647.queue+=plat_now_ns()-queue_start647;
-    if(!async648 && (r==VK_SUCCESS||r==VK_SUBOPTIMAL_KHR))vk_lsfg_presented(generated);
+    if(!async648 && (r==VK_SUCCESS||r==VK_SUBOPTIMAL_KHR))vk_count_interpolation_present(generated);
 #ifdef __ANDROID__
     // (Android says SUBOPTIMAL every frame while the picture is not pre-rotated for the panel (identity transform on a
     // portrait panel held sideways): the compositor turns it, which is fine; remaking the swapchain for it drained the
@@ -1353,7 +1353,7 @@ void backend_present(NvnTexture *t) {
         double ww = g_vk.sc_extent.width, wh = g_vk.sc_extent.height, s = fmin(ww / t->width, wh / t->height);
         double vw = t->width * s, vh = t->height * s;
         VkViewport viewport = {(float)((ww-vw)/2), (float)((wh-vh)/2), (float)vw, (float)vh, 0, 1};
-        bool color_direct = color_pending && !g_hdr_out &&
+        bool color_direct = !g_config.custom664 && color_pending && !g_hdr_out &&
             vk_game_color_present_info(b, &color_sample, &color_exponent, color_uv) &&
             vk_present_game_color_supported(viewport, (float)b->width, (float)b->height,
                                             !config_live_upscale_filter());
@@ -1461,6 +1461,8 @@ present_finished644:
     {
         void vk_gpuprof_frame(void);
         vk_gpuprof_frame();
+        extern void vk_scene_present(void);
+        vk_scene_present();
     }  // (debug) MHGU_CONTROL "gpuprof"
     { void menulearn_frame(void); menulearn_frame(); }  // (the frame's HUD pieces: runtime/menulearn.c)
     { void prompts_frame(void); prompts_frame(); }  // (keyboard and mouse button glyphs: runtime/hle/prompts.c)

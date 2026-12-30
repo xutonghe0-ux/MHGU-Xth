@@ -28,6 +28,8 @@
 // next every REPEAT_NS, until none is left or A is let go (a tap is one item, as before). Each send is the game's own
 // A, so a full box or an item that can't go is left as the game leaves it.
 #include <stdatomic.h>
+#include <pthread.h>
+#include "reward_receipt.h"
 #include "../config.h"
 #include "../hle.h"
 
@@ -81,11 +83,15 @@ static uint32_t quest_slot(uint32_t o, uint32_t mode, uint32_t x, uint32_t y) {
 // ---- the Palico Trader's cargo
 static uint32_t trade_state(uint32_t o) { return LD32(o + 4) >> 24; }
 
-static uint32_t trade_slot(uint32_t o, uint32_t mode, uint32_t x, uint32_t y) {
-    (void)o, (void)mode;
+uint32_t reward_trade_slot(unsigned x,unsigned y) {
     uint32_t save = LD32(LD32(0x9a3cd4u + 0x1094efcu));  // (as 0x9a3480 finds it)
     if (!save || y / 3 >= 3 || x >= 10) return 0;
     return save + 0xea4 + y / 3 * 0x88 + 0x10 + y % 3 * 40 + x * 4;
+}
+
+static uint32_t trade_slot(uint32_t o,uint32_t mode,uint32_t x,uint32_t y){
+    (void)o;(void)mode;
+    return reward_trade_slot(x,y);
 }
 
 static void trade_moved(Cpu *c, uint32_t o) {
@@ -191,6 +197,39 @@ static void update(Cpu *c, Box *b) {
     }
 }
 
+static pthread_mutex_t receipt_lock=PTHREAD_MUTEX_INITIALIZER;
+static RewardReceipt visible_receipt;
+void reward_receipt_record(RewardReceipt *receipt,uint32_t before,uint32_t after){
+    uint16_t id=(uint16_t)before;
+    unsigned old_count=before>>16;
+    unsigned new_count=(uint16_t)after==id?after>>16:0;
+    if(!id || old_count<=new_count)return;
+    unsigned i=0;
+    while(i<receipt->count && receipt->items[i].id!=id)++i;
+    if(i==REWARD_RECEIPT_CAPACITY)return;
+    if(i==receipt->count){
+        receipt->items[i].id=id;
+        receipt->items[i].quantity=0;
+        ++receipt->count;
+    }
+    receipt->items[i].quantity+=old_count-new_count;
+}
+void reward_receipt_publish(RewardReceipt *receipt){
+    if(!receipt->count)return;
+    pthread_mutex_lock(&receipt_lock);
+    visible_receipt=*receipt;
+    pthread_mutex_unlock(&receipt_lock);
+    receipt->count=0;
+}
+unsigned reward_receipt_snapshot(RewardReceipt *out){
+    pthread_mutex_lock(&receipt_lock);
+    unsigned count=visible_receipt.count;
+    if(out)*out=visible_receipt;
+    else visible_receipt.count=0;
+    pthread_mutex_unlock(&receipt_lock);
+    return count;
+}
+
 // Only the native quest reward screen can consume this request.
 static _Atomic uint64_t reward_seen538, reward_request538;
 static _Atomic unsigned reward_id538;
@@ -220,6 +259,7 @@ static bool empty_box539(uint32_t o,uint32_t mode){
 static void quest_update(Cpu *c) {
     static uint32_t owner,category;
     static bool sending;
+    static RewardReceipt receipt;
     static uint64_t next;
     uint32_t o=c->r[0],mode=c->r[1],state=quest_state(o);
     uint64_t now=plat_now_ns();
@@ -231,13 +271,15 @@ static void quest_update(Cpu *c) {
     atomic_store(&empty539,empty_box539(o,mode)?atomic_load(&reward_id538):0);
     unsigned request=atomic_exchange(&reward_request538,0);
     if(atomic_load(&empty539)){sending=false;request=0;}
+    if(!sending)reward_receipt_publish(&receipt);
     if(request && request==reward_page538()){sending=true;next=0;}
     uint32_t pad=festa_pad();
     if(mode>=6 || (state!=2 && state!=4) || (LD32(pad+PAD_TRG)&0xffff) ||
        (LD32(pad+PAD_DIRS)&0xf0))sending=false;
     update(c,&g_quest);
-    if(!sending || now<next)return;
-    if(quest_state(o)!=state){sending=false;return;}
+    if(!sending){reward_receipt_publish(&receipt);return;}
+    if(now<next)return;
+    if(quest_state(o)!=state){sending=false;reward_receipt_publish(&receipt);return;}
     next=now+REPEAT_NS;
     if(state==2){
         // Row 1 with zero scroll gives native state 4. Never confirm row 2 (sell).
@@ -256,13 +298,112 @@ static void quest_update(Cpu *c) {
         uint32_t before=LD32(slot);
         ST8(o+0xd8,i%8);ST8(o+0xd9,i/8);
         press_a(c,&g_quest,o,mode);
-        sending=quest_state(o)==4 && quest_slot(o,mode,i%8,i/8)==slot && LD32(slot)!=before;
+        uint32_t after=LD32(slot);
+        reward_receipt_record(&receipt,before,after);
+        sending=quest_state(o)==4 && quest_slot(o,mode,i%8,i/8)==slot && after!=before;
+        if(!sending)reward_receipt_publish(&receipt);
         return;
     }
     sending=false;
+    reward_receipt_publish(&receipt);
 }
 static void trade_update(Cpu *c) { update(c, &g_trade); }
-static void meow_update(Cpu *c) { update(c, &g_meow); }
+// Meownster Hunters has a separate menu and inventory from quest results.
+static _Atomic unsigned expedition_page, expedition_request;
+static _Atomic uint64_t expedition_seen;
+unsigned expedition_page703(void){
+    uint64_t seen=atomic_load(&expedition_seen);
+    return seen && plat_now_ns()-seen<180000000ull ? atomic_load(&expedition_page):0;
+}
+void expedition_start703(unsigned page){
+    if(page && page==expedition_page703())atomic_store(&expedition_request,page);
+}
+// Screen lifetime is independent of cursor updates during automatic sends.
+static _Atomic unsigned finish_page704,finish_request704;
+static _Atomic uint64_t layout_seen704;
+bool expedition_layout704(void){
+    uint64_t seen=atomic_load(&layout_seen704);
+    return seen && plat_now_ns()-seen<250000000ull;
+}
+unsigned expedition_finish704(void){
+    return expedition_layout704()?atomic_load(&finish_page704):0;
+}
+void expedition_end704(unsigned id){
+    if(id && id==expedition_finish704())atomic_store(&finish_request704,id);
+}
+static void meow_update(Cpu *c){
+    static uint32_t owner,inventory;
+    static unsigned serial;
+    static bool active;
+    static RewardReceipt receipt;
+    static uint64_t next;
+    uint32_t o=c->r[0],state=meow_state(o),list=LD32(o+0x14);
+    uint32_t base=list?LD32(list):0,count=list?LD32(list+4):0;
+    uint64_t now=plat_now_ns();
+    static unsigned finish_serial;
+    // State 2 is the native Finish-only screen. State 1 row 2 sells remaining items.
+    bool finish=state==2;
+    if(finish && (!expedition_finish704() || owner!=o))++finish_serial;
+    atomic_store(&finish_page704,finish?finish_serial:0);
+    atomic_store(&layout_seen704,state>=1 && state<=4?now:0);
+    unsigned end=atomic_exchange(&finish_request704,0);
+    bool ready=(state==1 || state==3 || state==4) && base && count && count<=48 &&
+        LD8(o+0x5a)==8 && LD8(o+0x5b)==6 && !LD16(o+0x5c);
+    if(!ready || owner!=o || inventory!=base || !expedition_page703()){
+        active=false;owner=o;inventory=base;
+        if(ready)++serial;
+    }
+    atomic_store(&expedition_page,ready?serial:0);
+    atomic_store(&expedition_seen,now);
+    unsigned request=atomic_exchange(&expedition_request,0);
+    if(!active)reward_receipt_publish(&receipt);
+    if(ready && request && request==serial && !active){active=true;next=0;}
+    uint32_t pad=festa_pad(),trg=LD32(pad+PAD_TRG);
+    if((trg&0xffff) || (LD32(pad+PAD_DIRS)&0xf0) || (LD32(pad+PAD_ON)&B_A))active=false;
+    if(finish && end && end==finish_serial && !(trg&0xffff) &&
+       !(LD32(pad+PAD_DIRS)&0xf0) && !(LD32(pad+PAD_ON)&B_A)){
+        ST32(pad+PAD_TRG,B_A);
+        fnhook_call_original(c,g_meow.fn);
+        ST32(pad+PAD_TRG,trg);
+        atomic_store(&finish_page704,0);
+        atomic_store(&layout_seen704,0);
+        return;
+    }
+    if(!active || now<next){
+        update(c,&g_meow);
+        if(!meow_state(o)){atomic_store(&finish_page704,0);atomic_store(&layout_seen704,0);}
+        return;
+    }
+    unsigned i=0;
+    while(i<count && !LD16(base+i*4))++i;
+    if(i==count || (state==1 && (LD8(o+0x2e)<2 || LD16(o+0x30)))){
+        active=false;reward_receipt_publish(&receipt);update(c,&g_meow);return;
+    }
+    uint32_t before=LD32(base+i*4);
+    // Leave Take Items with B. Row 1 enters Send, never row 2 (sell).
+    if(state==1)ST8(o+0x2d,1);
+    if(state==4){ST8(o+0x58,i%8);ST8(o+0x59,i/8);}
+    ST32(pad+PAD_TRG,state==3?0x4000u:B_A);
+    fnhook_call_original(c,g_meow.fn);
+    ST32(pad+PAD_TRG,trg);
+    uint32_t after=meow_state(o);
+    if(state==4)reward_receipt_record(&receipt,before,LD32(base+i*4));
+    active=state==3 ? after==1 : state==1 ? after==4 :
+        after==4 && LD32(o+0x14)==list && LD32(list)==base && LD32(base+i*4)!=before;
+    next=now+REPEAT_NS;
+    if(!active){reward_receipt_publish(&receipt);atomic_store(&expedition_page,0);}
+}
+
+
+// Visible return map, independent of the native input callback.
+static _Atomic uint64_t seen717;
+void return_map_seen744(void){
+    atomic_store(&seen717,plat_now_ns());
+}
+unsigned return_map717(void){
+    uint64_t seen=atomic_load(&seen717);
+    return seen && plat_now_ns()-seen<100000000ull && !expedition_layout704();
+}
 
 void rewardbox_init(void) {
     fnhook_set(g_quest.fn, hle_register("rewardbox:update", quest_update));

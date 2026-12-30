@@ -21,10 +21,15 @@ endif()
 # ---------------------------------------------------------------- runtime (libmain.so)
 file(GLOB RT_SRC ${S}/runtime/*.c ${S}/runtime/hle/*.c ${S}/runtime/services/*.c ${S}/runtime/net/*.c
                  ${S}/runtime/nvn/vulkan/*.c)
+file(GLOB RM_LUA_SOURCES ${S}/third_party/lua/src/*.c)
+list(FILTER RM_LUA_SOURCES EXCLUDE REGEX "/(lua|luac)[.]c$")
+list(APPEND RT_SRC ${RM_LUA_SOURCES})
+include_directories(${S}/third_party/lua/src)
+
 # Drop Baidu-sync conflict copies (filenames carry a Chinese "冲突文件" + timestamp suffix; cmd.exe can't compile GBK paths)
 list(FILTER RT_SRC EXCLUDE REGEX "Administrator_20261109020619")
 list(APPEND RT_SRC
-  ${S}/runtime/nvn/objects.c ${S}/runtime/nvn/cmdbuf.c ${S}/runtime/nvn/nvn_args.c ${S}/runtime/nvn/tegra.c
+  ${S}/runtime/nvn/objects.c ${S}/runtime/nvn/cmdbuf.c ${S}/runtime/nvn/frame_report.c ${S}/runtime/nvn/nvn_args.c ${S}/runtime/nvn/tegra.c
   ${S}/runtime/nvn/formats.c ${S}/runtime/nvn/backend_null.c ${S}/runtime/nvn/astc.c ${S}/runtime/nvn/bcn.c ${S}/runtime/nvn/maxwell/translate.c
   ${S}/runtime/platform/android.c ${S}/runtime/platform/android_gpu.c ${S}/runtime/platform/android_perf.c
   ${S}/third_party/lsfg/lsfg_chain.c ${S}/third_party/lsfg/lsfg_dll.c
@@ -93,6 +98,25 @@ add_custom_target(font_obj DEPENDS ${FONT_OBJ})
 
 file(GLOB RYUSRV ${S}/runtime/net/ryusrv/*.cpp)
 set_source_files_properties(${RYUSRV} PROPERTIES COMPILE_OPTIONS "-std=c++20" INCLUDE_DIRECTORIES "${S}/runtime/net/ryusrv/shim;${S}/runtime/net/ryusrv")
+set(WAMR_ROOT_DIR ${S}/third_party/wamr)
+set(WAMR_BUILD_PLATFORM android)
+set(WAMR_BUILD_TARGET AARCH64)
+set(WAMR_BUILD_INTERP 1)
+set(WAMR_BUILD_FAST_INTERP 1)
+set(WAMR_BUILD_FAST_JIT 0)
+set(WAMR_BUILD_AOT 1)
+set(WAMR_BUILD_LIBC_WASI 0)
+set(WAMR_BUILD_LIBC_BUILTIN 0)
+set(WAMR_DISABLE_HW_BOUND_CHECK 1)
+set(WAMR_DISABLE_STACK_HW_BOUND_CHECK 1)
+include(${WAMR_ROOT_DIR}/build-scripts/runtime_lib.cmake)
+add_library(xth_wamr STATIC ${WAMR_RUNTIME_LIB_SOURCE})
+set_target_properties(xth_wamr PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_definitions(xth_wamr PRIVATE APP_THREAD_STACK_SIZE_DEFAULT=1048576 APP_THREAD_STACK_SIZE_MIN=24576)
+set_source_files_properties(${S}/runtime/runtime_mod_wasm.c PROPERTIES COMPILE_DEFINITIONS RM_USE_WAMR=1)
+set(GU_IMAGE "${CMAKE_BINARY_DIR}/../gu/armv7a-none-eabi/release/relink-gu")
+set_source_files_properties(${S}/runtime/gu_content.c PROPERTIES COMPILE_DEFINITIONS "GU_IMAGE=\"${GU_IMAGE}\""
+  OBJECT_DEPENDS "${GU_IMAGE}")
 add_library(main SHARED ${RYUSRV} ${RT_SRC} ${S}/runtime/hle/offline_asr.cpp ${S}/runtime/overlay.cpp ${S}/runtime/settings_panel.cpp ${S}/runtime/touch.cpp
                         ${S}/runtime/encyclopedia_ui.cpp ${S}/runtime/binding_view.cpp ${S}/runtime/perfstats.cpp ${IMGUI_SRC} ${S}/runtime/nvn/vulkan/vma.cpp  ${ENET_SRC} ${ZSTD_SRC})
 
@@ -139,7 +163,7 @@ target_include_directories(main PRIVATE ${S}/third_party/volk)
 target_compile_options(main PRIVATE "$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-include ${S}/third_party/volk/volk.h>")
 add_dependencies(main font_obj)
 # Three independent transports; Opus and Rust support the Relink mode.
-target_link_libraries(main PRIVATE ${FONT_OBJ} SDL3 mhguffmpeg adrenotools whisper
+target_link_libraries(main PRIVATE xth_wamr ${FONT_OBJ} SDL3 mhguffmpeg adrenotools whisper
   ${DEPS}/shaderc/lib/libshaderc_combined.a android log dl m z)
 # The game code library binds the runtime's functions (rt_dispatch, the NEON helpers...) by name: all exported.
 # The static libraries stay inside.

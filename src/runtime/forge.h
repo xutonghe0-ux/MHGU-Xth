@@ -35,3 +35,6 @@ void forge_imgui_run(void *cpu, int which);
 #ifdef __cplusplus
 }
 #endif
+
+bool forge_has_legacy_sdk(void);
+void forge_use_builtin_sdk(void);

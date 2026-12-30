@@ -66,6 +66,37 @@ void hle_override(uint32_t addr, HostFn fn, const char *name) {
     override_count++;
 }
 
+int hle_route_replace(const char *name, HostFn fn, HostFn *previous) {
+    if (!name || !*name || !fn || !previous) return -1;
+    pthread_mutex_lock(&hle_lock);
+    for (int i = 0; i < hle_count; i++) {
+        if (strcmp(hle_slots[i].name, name)) continue;
+        HostFn old = __atomic_load_n(&hle_slots[i].fn, __ATOMIC_ACQUIRE);
+        if (!old) { pthread_mutex_unlock(&hle_lock); return -1; }
+        __atomic_store_n(&hle_slots[i].fn, fn, __ATOMIC_RELEASE);
+        *previous = old;
+        pthread_mutex_unlock(&hle_lock);
+        return 0;
+    }
+    pthread_mutex_unlock(&hle_lock);
+    return -1;
+}
+
+int hle_route_restore(const char *name, HostFn fn, HostFn restore) {
+    if (!name || !*name || !fn || !restore) return -1;
+    pthread_mutex_lock(&hle_lock);
+    for (int i = 0; i < hle_count; i++) {
+        if (strcmp(hle_slots[i].name, name)) continue;
+        HostFn cur = __atomic_load_n(&hle_slots[i].fn, __ATOMIC_ACQUIRE);
+        if (cur != fn) { pthread_mutex_unlock(&hle_lock); return -1; }  // (another hook is above this one)
+        __atomic_store_n(&hle_slots[i].fn, restore, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&hle_lock);
+        return 0;
+    }
+    pthread_mutex_unlock(&hle_lock);
+    return -1;
+}
+
 static __thread uint32_t unimpl_pc;
 static int unimpl_counts[MAX_HLE];
 static void hle_unimplemented(Cpu *c) {
@@ -93,15 +124,22 @@ uint32_t guest_sym(const char *name) {
 }
 
 static uint32_t hle_next = HLE_HEAP;
-uint32_t hle_alloc(uint32_t size) {
+uint32_t hle_try_alloc(uint32_t size) {
     static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    uint32_t need = (size + 63) & ~63u;
+    if (need < 64) need = 64;
     pthread_mutex_lock(&m);
+    if (hle_next + need > HLE_HEAP + HLE_HEAP_SIZE) { pthread_mutex_unlock(&m); return 0; }
     uint32_t a = hle_next;
-    hle_next += (size + 63) & ~63u;
-    if (hle_next > HLE_HEAP + HLE_HEAP_SIZE) FATAL("HLE heap exhausted\n");
+    hle_next += need;
     pthread_mutex_unlock(&m);
-    plat_commit(GUEST_BASE + a, size);
-    memset(G2H(a), 0, size);
+    plat_commit(GUEST_BASE + a, need);
+    memset(G2H(a), 0, need);
+    return a;
+}
+uint32_t hle_alloc(uint32_t size) {
+    uint32_t a = hle_try_alloc(size);
+    if (!a) FATAL("HLE heap exhausted\n");
     return a;
 }
 
@@ -297,12 +335,23 @@ bool fnhook_builtin_shadowed(uint32_t addr, bool outer) {
     return !outer || fnhook_outer(addr) != 0;
 }
 
+#include "runtime_mod.h"
+
 int fnhook_enter(Cpu *c, uint32_t addr) {
     if (hook_bypass(c) == addr) {
         set_hook_bypass(c, 0);
         return 0;
     }
     uint32_t detour = fnhook_outer(addr);
+    if (!detour && runtime_mod_hook_has(addr)) {
+        runtime_mod_hook_enter(c, addr);
+        return 1;
+    }
+    if (!detour && runtime_mod_force_interp(addr)) {
+        c->pc = addr;
+        interp_run(c);
+        return 1;
+    }
     if (!detour) detour = fnhook_get(addr);
     if (!detour) return 0;
     c->pc = detour;  // (in the function's place: the detour returns to the function's caller)
@@ -312,6 +361,10 @@ int fnhook_enter(Cpu *c, uint32_t addr) {
 
 // From an outer layer: on to the hook behind it (a mod's), or the function itself when there is none
 void fnhook_call_next(Cpu *c, uint32_t addr) {
+    if (runtime_mod_hook_has(addr)) {
+        runtime_mod_hook_enter(c, addr);
+        return;
+    }
     if (!((g_fnhook[addr >> 5] >> ((addr >> 2) & 7)) & 1)) {
         fnhook_call_original(c, addr);
         return;
@@ -325,8 +378,22 @@ void fnhook_call_next(Cpu *c, uint32_t addr) {
     rt_dispatch(c);
 }
 
+void fnhook_rm_update(uint32_t addr) {
+    if (addr >= HLE_BASE || !dispatch_lookup(addr)) return;
+    pthread_mutex_lock(&hook_lock);
+    int i = 0;
+    while (i < nhooks && hooks[i].addr != addr) ++i;
+    if (i == nhooks) i = -1;
+    uint32_t detour = i >= 0 ? hooks[i].detour : 0, outer = i >= 0 ? hooks[i].outer : 0;
+    uint8_t bit = (uint8_t)(1u << ((addr >> 2) & 7));
+    if (detour || outer || runtime_mod_hook_has(addr) || runtime_mod_force_interp(addr)) __atomic_fetch_or(&g_fnhook[addr >> 5], bit, __ATOMIC_RELEASE);
+    else __atomic_fetch_and(&g_fnhook[addr >> 5], (uint8_t)~bit, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&hook_lock);
+    interp_code_changed();
+}
+
 void fnhook_call_original(Cpu *c, uint32_t addr) {
-    if (interpreted(addr)) {  // (its code was changed: dispatch_interpret)
+    if (interpreted(addr) || runtime_mod_force_interp(addr)) {  // (its code was changed: dispatch_interpret)
         c->pc = addr;
         interp_run(c);
         return;
@@ -416,10 +483,12 @@ void dispatch_thread_done(Cpu *c) {  // (its thread has left the guest's code fo
 static GuestFn dispatch_slow(Cpu *c, DEntry *dcache) {
     uint32_t pc = c->pc;
     if (pc >= HLE_BASE && pc < HLE_BASE + HLE_SIZE) {
+        if (pc >= RM_CALLBACK_BASE && !(pc & 15u)) return runtime_mod_guest_callback;
         rt_unwind_point();
         int i = (int)((pc - HLE_BASE) / 16);
         if (i < hle_count) {
-            if (hle_slots[i].fn) return hle_slots[i].fn;
+            HostFn fn = __atomic_load_n(&hle_slots[i].fn, __ATOMIC_ACQUIRE);
+            if (fn) return fn;
             unimpl_pc = pc;
             return hle_unimplemented;
         }

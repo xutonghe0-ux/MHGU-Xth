@@ -29,6 +29,9 @@
 
 #include "config.h"
 #include "forge.h"
+#include "runtime_mod.h"
+#include "mod_native.h"
+#include "mod_native_scoped.h"
 #include "hle.h"
 #include "hle/input.h"
 #include "interp.h"
@@ -58,9 +61,24 @@ typedef struct {
     uint32_t on_nvn[3];    // optional Forge 2 callbacks; old plugins leave them zero
     uint32_t param;  // PluginInitParam: u16 major, minor, patch; char name[64]
     bool active;  // not rejected (a plugin without forge_onLoad is active too)
+    bool skip_sdk;
 } Plugin;
 static Plugin plugins[MAX_PLUGINS];
 static int nplugins;
+static bool forge_plugins_off;
+static uint32_t at_plugin = PLUGIN_BASE, at_high = PLUGIN2_BASE;
+static Plugin *legacy_sdk;
+
+bool forge_has_legacy_sdk(void) { return legacy_sdk != NULL; }
+
+// Only the provider is redundant. Its client NROs still run all their callbacks.
+void forge_use_builtin_sdk(void) {
+    if (legacy_sdk) {
+        legacy_sdk->skip_sdk = true;
+        LOG("[forge] %s: legacy registrations now share Relink's GU tables\n", legacy_sdk->name);
+    }
+}
+
 static uint32_t main_text;
 static int log_level = 1;  // Forge LogLevel: 0 debug, 1 info, 2 warn, 3 error (MHGU_FORGE_LOG)
 
@@ -564,11 +582,18 @@ static bool hook_args(const char *fn, uint32_t out, uint32_t orig) {
 }
 
 // Hook forge_hook_create(void *target, void *detour, void **original): returned in memory (r0)
+#include "forge_scoped.inc"
+
 HLE_FUNC("forge_hook_create", f_hook_create) {
     uint32_t out = ARG(0), target = ARG(1), detour = ARG(2), orig = ARG(3), tramp;
     if (!hook_args("forge_hook_create", out, orig)) return;
     ST32(out, target), ST32(out + 4, detour);
-    if (!hook_install(target, detour, orig != 0, &tramp)) return;
+    Scope *owner = scope_of(detour);
+    Scope *caller = scope_of(g_ip_last);
+    if (caller && owner != caller) { caller->error = RM_SCOPE_HOOK; return; }
+    if (owner) {
+        if (!scope_hook(owner, target, detour, &tramp)) return;
+    } else if (!hook_install(target, detour, orig != 0, &tramp)) return;
     ST32(out + 8, tramp);
     if (orig) ST32(orig, tramp);
 }
@@ -1302,6 +1327,7 @@ void forge_nvn_present(Cpu *c, uint32_t queue, uint32_t window, int texture_inde
 }
 
 void forge_plugins_imgui(Cpu *c, int which, uint32_t a0, uint32_t a1, uint32_t a2) {
+    scope_imgui(c, which, a0, a1, a2);
     for (int i = 0; i < nplugins; i++)
         if (plugins[i].active && plugins[i].on_imgui[which])
             plugin_call(c, plugins[i].on_imgui[which], a0, a1, a2, 0);
@@ -1367,10 +1393,11 @@ static void app_run(Cpu *c) {
     flog(0, "Preparing to load %d plugins", nplugins);
     for (int i = 0; i < nplugins; i++) {
         flog(1, "Loading plugin app:/nativeNX/plugins/%s", plugins[i].name);
-        plugin_initializers(c, plugins[i].m);
+        if (!plugins[i].skip_sdk) plugin_initializers(c, plugins[i].m);
     }
     for (int i = 0; i < nplugins; i++) {
         Plugin *p = &plugins[i];
+        if (p->skip_sdk) continue;
         p->param = hle_alloc(72);
         p->active = true;
         flog(0, "Resolving symbols for plugin app:/nativeNX/plugins/%s", p->name);
@@ -1390,6 +1417,11 @@ static void app_run(Cpu *c) {
         (void)patch;
         // The emulators' Lag Compensation plugin (the port's net/hitsync.c as a Forge plugin): the port has it built in
         // and speaks its messages in crossplay, and with both on every hit would be reported twice.
+        if (!strcmp(gstr(p->param + 6), "Partial Archives") &&
+            !(getenv("MHGU_FORGE_PARTIAL") && *getenv("MHGU_FORGE_PARTIAL") == '1')) {
+            LOG("[forge] Partial Archives handled by the runtime\n");
+            continue;
+        }
         if (!strcmp(gstr(p->param + 6), "Lag Compensation")) {
             LOG("[forge] plugin %s (Lag Compensation) not started: built into the port ([Multiplayer] LagCompensation)\n", p->name);
             p->active = false;
@@ -1425,9 +1457,14 @@ static void frame_update(Cpu *c) {
         memcpy(&c->r[0], &dt, 4);
         plugin_call_regs(c, plugins[i].on_update);
     }
+    gu_styles_update(c, dt);
     input_frame();  // (Forge reads the input when it draws, after the updates: the plugins' view is the last frame's)
     overlay_frame(c);
     c->r[0] = ret[0], c->r[1] = ret[1], c->v.f[0] = s0;
+    Cpu *previous = scope_cpu;
+    scope_cpu = c;
+    if (runtime_mods_loaded_count()) runtime_mods_frame(dt);
+    scope_cpu = previous;
 }
 
 // a path under dir, matched without regard to case (mods come from every kind of system); false if missing
@@ -1706,7 +1743,7 @@ void forge_init(void) {
         if (d) closedir(d);
     }
     str_savedata = gstring("savedata");
-    uint32_t at = PLUGIN_BASE, at2 = PLUGIN2_BASE;
+    uint32_t at = at_plugin, at2 = at_high;
     for (int i = 0; i < nf; i++) {
         size_t len;
         uint8_t *data = read_all(found[i], &len);
@@ -1730,6 +1767,14 @@ void forge_init(void) {
         p->m = m;
         p->on_load = loader_module_symbol(m, "forge_onLoad");
         p->on_init = loader_module_symbol(m, "forge_onInit");
+            // Old and patched SDKs own the same GU tables. Never start two writers.
+            if (!strcasecmp(name, "mhgu-sdk.nro") || !strcasecmp(name, "mhgu_sdk_runtime.nro") ||
+                loader_module_symbol(m, "relink_content_v1")) {
+                p->skip_sdk = legacy_sdk != NULL;
+                if (legacy_sdk) flog(3, "%s: skipping duplicate legacy SDK", name);
+                else legacy_sdk = p;
+            }
+
         p->on_update = loader_module_symbol(m, "forge_onUpdate");
         p->on_imgui[FORGE_IMGUI_INIT] = loader_module_symbol(m, "forge_onImGuiInit");
         p->on_imgui[FORGE_IMGUI_RENDER] = loader_module_symbol(m, "forge_onImGuiRender");
@@ -1747,6 +1792,7 @@ void forge_init(void) {
         else at = (at + m->size + 0xFFFF) & ~0xFFFFu;
         if (high) LOG("[forge] %s is in the second plugin region (%08x)\n", name, m->base);
     }
+    at_plugin = at; at_high = at2;
     // Host settings need the overlay even when no Forge mods are installed.
     fnhook_set(text_addr(OFF_UPDATE), hle_register("forge:update", frame_update));
     overlay_start(layers, nl);
@@ -1755,4 +1801,12 @@ void forge_init(void) {
     fnhook_set(text_addr(OFF_SYSTEM_CTOR), hle_register("forge:cSystem::cSystem", system_ctor));
     fnhook_set(text_addr(OFF_SYSTEM_DTOR), hle_register("forge:cSystem::~cSystem", system_dtor));
     fnhook_set(text_addr(OFF_APP_RUN), hle_register("forge:sApp::run", app_run));
+}
+
+void forge_rm_input_sticks(int32_t out[4]) { for (int i = 0; i < 4; i++) out[i] = in_sticks[i]; }
+int forge_rm_input_touch(float *x, float *y) {
+    if (!touch_down) return 0;
+    if (x) *x = touch_x;
+    if (y) *y = touch_y;
+    return 1;
 }

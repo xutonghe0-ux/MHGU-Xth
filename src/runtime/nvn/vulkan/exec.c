@@ -27,6 +27,7 @@
 #endif
 
 #include "../../kernel.h"
+#include "../../romfs.h"
 #include "../../hle/mousecam.h"
 #include "../../hle/menuptr.h"
 #include "low_hud.h"
@@ -517,35 +518,78 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
     }
 }
 
-// ================================================================== transient memory ring
+// ================================================================== transient memory rings
 // 32 MB host-visible chunks; a chunk is reused once every submission that allocated from it has completed.
+// Two rings. RING_DRAW: what draws read in place (vertices, indices, uniforms), in video memory the CPU can write where
+// there is any: the GPU reads it faster (4K on an RTX 5070 Ti: 1.05 ms a frame, 1.14 from system RAM). RING_STAGING:
+// what is only copied into images and buffers (1 MB of textures a frame), in system RAM.
+// Issue #608: on an RTX 3050 Laptop (driver 546.30) parts of such video memory chunks take 15 - 24 ms per MB to write
+// instead of 0.2 - 0.4, a hitch each time the ring came round to them. So the draw ring's chunks have their write speed
+// measured, and the ring moves to system RAM for good when one has slow parts.
+// MHGU_RING_HOST=1: the draw ring in system RAM from the start; 0: never measured or moved.
 #define CHUNK_SIZE (32ull << 20)
-typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t size, used, seq; } Chunk;
-static Chunk *chunks;
-static int nchunks, active = -1;
+enum { RING_DRAW, RING_STAGING, RINGS };
+typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t size, used, seq; int checks; } Chunk;
+static struct { Chunk *chunks; int n, active; } rings[RINGS] = {{.active = -1}, {.active = -1}};
+static int ring_host = -1;  // the draw ring: 1 in system RAM, 0 in video memory (where the CPU can write it)
+static bool ring_measured = true;
 
-static int new_chunk(uint64_t size) {
-    chunks = realloc(chunks, (nchunks + 1) * sizeof *chunks);
-    Chunk *c = &chunks[nchunks];
+static int new_chunk(int r, uint64_t size) {
+    if (ring_host < 0) {
+        const char *v = getenv("MHGU_RING_HOST");
+        ring_host = v && atoi(v) != 0;
+        ring_measured = !v;
+    }
+    rings[r].chunks = realloc(rings[r].chunks, (rings[r].n + 1) * sizeof(Chunk));
+    Chunk *c = &rings[r].chunks[rings[r].n];
     memset(c, 0, sizeof *c);
-    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
-                             .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
-    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO,
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+    if (r == RING_DRAW)
+        bi.usage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VmaAllocationCreateInfo ai = {.usage = r == RING_STAGING || ring_host ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST : VMA_MEMORY_USAGE_AUTO,
                                   .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
     VmaAllocationInfo info;
     VK_CHECK(vmaCreateBuffer(g_vk.vma, &bi, &ai, &c->buf, &c->mem, &info));
     c->ptr = info.pMappedData;
     c->size = size;
-    return nchunks++;
+    // (measured when new and at its first two reuses: a driver may only move it to video memory once the GPU uses it)
+    VkMemoryPropertyFlags mf;
+    vmaGetMemoryTypeProperties(g_vk.vma, info.memoryType, &mf);
+    if (r == RING_DRAW && ring_measured && !ring_host && (mf & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+        g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+        c->checks = 3;
+    return rings[r].n++;
 }
 
-VkSpan vk_transient(uint64_t size, uint64_t align) {
+// Whether parts of an idle chunk are slow to write: 16 KB at each MB, below 300 MB/s three times in a row (a slow part
+// does ~65, the slowest links in use over 1000), at two places (the slow parts are MBs long). Overwrites the chunk.
+#define SLOW_PROBE 16384
+#define SLOW_NS (SLOW_PROBE * 10ull / 3)
+static bool chunk_slow(Chunk *c) {
+    static const uint8_t src[SLOW_PROBE];
+    int slow = 0;
+    for (uint64_t off = 0; off + SLOW_PROBE <= c->size; off += 1 << 20) {
+        uint64_t best = ~0ull;
+        for (int k = 0; k < 3 && best > SLOW_NS; k++) {
+            uint64_t t = plat_now_ns();
+            memcpy(c->ptr + off, src, SLOW_PROBE);
+            t = plat_now_ns() - t;
+            if (t < best) best = t;
+        }
+        if (best <= SLOW_NS || ++slow < 2) continue;
+        LOG("[vk] video memory is slow to write here (%.0f MB/s, %llu MB into a chunk): vertices and uniforms go in system RAM\n",
+            SLOW_PROBE * 1e3 / best, (unsigned long long)(off >> 20));
+        return true;
+    }
+    return false;
+}
+
+static VkSpan ring_alloc(int r, uint64_t size, uint64_t align) {
     if (align < 16) align = 16;
     uint64_t pending = vk_pending_seq();
-    if (active >= 0) {
-        Chunk *c = &chunks[active];
+    if (rings[r].active >= 0) {
+        Chunk *c = &rings[r].chunks[rings[r].active];
         uint64_t off = (c->used + align - 1) & ~(align - 1);
         if (off + size <= c->size) {
             c->used = off + size;
@@ -555,13 +599,33 @@ VkSpan vk_transient(uint64_t size, uint64_t align) {
     }
     uint64_t done = vk_completed_seq();
     int pick = -1;
-    for (int i = 0; i < nchunks; i++)
-        if (i != active && chunks[i].seq <= done && chunks[i].size >= size) { pick = i; break; }
-    if (pick < 0) pick = new_chunk(size > CHUNK_SIZE ? size : CHUNK_SIZE);
-    active = pick;
-    chunks[pick].used = size;
-    chunks[pick].seq = pending;
-    return (VkSpan){chunks[pick].buf, 0, chunks[pick].ptr};
+    for (int i = 0; i < rings[r].n; i++)
+        if (i != rings[r].active && rings[r].chunks[i].seq <= done && rings[r].chunks[i].size >= size) { pick = i; break; }
+    uint64_t fresh = size > CHUNK_SIZE ? size : CHUNK_SIZE;
+    if (pick < 0) pick = new_chunk(r, fresh);
+    if (rings[r].chunks[pick].checks) {
+        rings[r].chunks[pick].checks--;
+        if (chunk_slow(&rings[r].chunks[pick])) {  // every chunk goes once the work that may read it has completed
+            for (int i = 0; i < rings[r].n; i++) vk_defer_buffer(rings[r].chunks[i].buf, rings[r].chunks[i].mem);
+            rings[r].n = 0;
+            ring_host = 1;
+            pick = new_chunk(r, fresh);
+        }
+    }
+    Chunk *c = &rings[r].chunks[pick];
+    rings[r].active = pick;
+    c->used = size;
+    c->seq = pending;
+    return (VkSpan){c->buf, 0, c->ptr};
+}
+
+VkSpan vk_transient(uint64_t size, uint64_t align) { return ring_alloc(RING_DRAW, size, align); }
+VkSpan vk_staging(uint64_t size, uint64_t align) { return ring_alloc(RING_STAGING, size, align); }
+
+VkSpan vk_staging_copy(const void *data, uint64_t size, uint64_t align) {
+    VkSpan s = vk_staging(size ? size : 16, align);
+    if (size) memcpy(s.ptr, data, size);
+    return s;
 }
 
 VkSpan vk_transient_copy(const void *data, uint64_t size, uint64_t align) {
@@ -1020,6 +1084,8 @@ static void st_defaults(void) {
 }
 
 void vk_exec_init(void) {
+    extern void rm_scene_enable(void);
+    rm_scene_enable();
     st_defaults();
     if (!g_vk.has_timeline || g_vk.no_poll) fence_init();
 }
@@ -1689,13 +1755,44 @@ static bool pass_ds_written;
 // pass_want_depth: what the pass began for
 static bool pass_models, pass_want_depth, ms_want_depth;
 
+#include "../scene_pass.h"
+static bool shader_prewarm_enabled(void) { return g_config.shader_prewarm && !getenv("MHGU_NO_PREWARM"); }
+#include "scene_fx.h"
+static ScenePass scene_pass;
+static VkImageView scene_color_view, scene_depth_view;
+static VkPipelineLayout pc_layout(void);
+
 void vk_end_pass(void) {
     if (!in_pass) return;
     ui_group_end();
     hud_loading_finish(&ui_loading_tiles, (16.0f / 9.0f) / g_render_aspect);
     if (ui_nrecent != ui_pass_recent) ui_results_last = ui_results_pass;
+    const RmSceneFrame *filtered = NULL;
+    VkRenderPass filter_rp = VK_NULL_HANDLE;
+    // Still in the scene pass, before any resolve or post-processing.
+    if (scene_continuation || scene_pass_ready(&scene_pass)) {
+        const RmSceneFrame *frame = scene_continuation ? scene_continuation : rm_scene_take();
+        scene_continuation = NULL;
+        if (frame && scene_depth_view && (filter_rp = scene_fx_filter_pass(frame, pass_color[0]))) {
+            filtered = frame;
+        } else if (frame) {
+            scene_fx_draw(frame, pass_rp, pass_samples, pass_w, pass_h, pc_layout(), VK_NULL_HANDLE);
+            ss_forget();
+        }
+    }
     vkCmdEndRenderPass(vk_cmd());
     in_pass = false;
+    if (filtered) {
+        // vk_render_pass uses GENERAL and external dependencies covering
+        // depth writes and fragment reads. Never sample a live attachment.
+        VkFramebuffer fb = vk_framebuffer(filter_rp, &scene_color_view, 1, pass_w, pass_h);
+        VkRenderPassBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = filter_rp,
+            .framebuffer = fb, .renderArea = {{0, 0}, {pass_w, pass_h}}};
+        vkCmdBeginRenderPass(vk_cmd(), &bi, VK_SUBPASS_CONTENTS_INLINE);
+        scene_fx_draw(filtered, filter_rp, 1, pass_w, pass_h, scene_edge_layout, scene_depth_view);
+        vkCmdEndRenderPass(vk_cmd());
+        ss_forget();
+    }
 #ifdef MHGU_DUAL_SCREEN
     if (!g_bottom_hud_on) bottom_hud_discard();  // (turned off during the pass: its draws are never replayed later)
     else if (bottom_hud_flush(vk_cmd(), pass_rp, pass_color, pass_ncolor, pass_depth, pass_samples, submit_seq + 1))
@@ -2357,6 +2454,22 @@ static void begin_pass(bool needs_depth_stencil, VkRenderPassBeginInfo *deferred
     }
     ss_forget();
     pass_draws_at = stat_draws;
+    bool eligible = rm_scene_pending() && aa_pass_frame != g_present_count && !pass_models &&
+                    pass_ncolor == 1 && scene_fx_color(pass_color[0]) && pass_depth != VK_FORMAT_UNDEFINED &&
+                    pass_depth != VK_FORMAT_S8_UINT && pass_w == g_render_host[0] && pass_h == g_render_host[1];
+    scene_pass_begin(&scene_pass, g_present_count, eligible ? (uintptr_t)st.rt.color[0] : 0, (uintptr_t)st.rt.depth, eligible);
+    // Only full-size single-sample base views can be sampled this way.
+    // In particular, MSAA depth is attachment-only. Never make it readable.
+    scene_depth_view = VK_NULL_HANDLE;
+    if (eligible && nviews == 2 && pass_samples == 1 && !pass_msaa && !st.rt.has_dview &&
+        att[0] != att[1] && att[1]->base_type == VK_IMAGE_VIEW_TYPE_2D && att[1]->samples == 1 &&
+        att[1]->width == pass_w && att[1]->height == pass_h) {
+        scene_color_view = views[0];
+        scene_depth_view = vk_image_view(att[1], VK_IMAGE_VIEW_TYPE_2D, pass_depth, 0, 1, 0, 1,
+                                         (VkComponentMapping){0}, VK_IMAGE_ASPECT_DEPTH_BIT);
+    }
+    if (!scene_pass.writes) scene_continuation = NULL;  // different frame, attachments or ineligible pass
+
     if (gp_active) { gp_rt0 = st.rt.ncolor ? st.rt.color[0] : NULL; gp_depth = st.rt.depth; }
     pass_ds_written = false;
     if (g_dump_active) {  // (debug) the pass's targets: texture object, size, NVN format
@@ -2999,11 +3112,97 @@ static char *scene_alpha_reject(Prog *p, const char *src) {
     return out;
 }
 
+#include "material668.inc"
+
+#include "mod_shaders.h"
+#include "../../mod_native_render.h"
+#include "../../runtime_render_hooks.h"
+#include "../../runtime_mod.h"
+static uint64_t code_hash(uint64_t addr, uint64_t cmax, int stage);
+static const char *shader_stage_name(int stage) {
+    return stage == STAGE_VERTEX ? "vert" : stage == STAGE_FRAGMENT ? "frag" : "comp";
+}
+
+static bool shader_bindings_compatible(const uint32_t *stock, size_t stock_words,
+                                       const uint32_t *edited, size_t edited_words) {
+    VkBindingInfo expected[MAX_BIND], actual[MAX_BIND];
+    int expected_count = vk_reflect(stock, stock_words, expected, MAX_BIND);
+    int actual_count = vk_reflect(edited, edited_words, actual, MAX_BIND);
+    if (expected_count == MAX_BIND || actual_count == MAX_BIND) return false;
+    for (int i = 0; i < actual_count; i++) {
+        for (int j = 0; j < i; j++)
+            if (actual[i].set == actual[j].set && actual[i].binding == actual[j].binding) return false;
+        int j = 0;
+        while (j < expected_count && (actual[i].set != expected[j].set ||
+               actual[i].binding != expected[j].binding || actual[i].type != expected[j].type)) ++j;
+        if (j == expected_count) return false;
+    }
+    return true;
+}
+
+static char *wrap_render_fragment(const char *source, unsigned hdr) {
+    return hdr ? vk_hdr_wrap_fs(source, hdr) : vk_hdr_guard_fs(source);
+}
+
+static uint32_t *compile_modded_shader(const char *stock, int stage, unsigned hdr, uint64_t id,
+                                       const char *label, size_t *words, bool *applied) {
+    char *wrapped = stage == STAGE_FRAGMENT && hdr ? wrap_render_fragment(stock, hdr) : NULL;
+    uint32_t *base = vk_glsl_to_spirv(wrapped ? wrapped : stock, stage, label, words);
+    free(wrapped);
+    const RmShader *edit = id ? rm_shader_find(stage, id) : NULL;
+    if (!edit || !base) return base;
+    char *source = rm_shader_wrap(stock, edit);
+    char *hdr_source = source && stage == STAGE_FRAGMENT ? wrap_render_fragment(source, hdr) : NULL;
+    size_t edited_words = 0;
+    uint32_t *recompiled = source ?
+        vk_glsl_to_spirv(hdr_source ? hdr_source : source, stage, edit->owner, &edited_words) : NULL;
+    free(hdr_source);
+    free(source);
+    bool accepted = recompiled && shader_bindings_compatible(base, *words, recompiled, edited_words);
+    LOG("[shader-mod] %s %016llx.%s %s\n", edit->owner, (unsigned long long)id,
+        shader_stage_name(stage), accepted ? "applied" : "rejected, using stock stage");
+    if (!accepted) {
+        free(recompiled);
+        return base;
+    }
+    free(base);
+    *words = edited_words;
+    *applied = true;
+    return recompiled;
+}
+
+// Native render/shader interface: hash the guest shader code (stable key for mods) and let registered mod callbacks
+// transform the translated GLSL before compilation. On success the ShaderInfo owns the new NUL-terminated buffer.
+static uint64_t shader_code_hash(uint64_t code, uint64_t max_len) {
+    if (!code || !max_len) return 0;
+    const uint8_t *p = G2H((uint32_t)code);
+    uint32_t n = (uint32_t)(max_len < 65536 ? max_len : 65536);
+    uint64_t h = 1469598103934665603ull;
+    for (uint32_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; }
+    return h;
+}
+static void shader_transform(ShaderInfo *si, uint64_t code, uint64_t cmax, uint32_t stage) {
+    if (!si || !si->msl || !code) return;
+    char *out = NULL;
+    uint32_t n = 0;
+    uint64_t h = shader_code_hash(code, cmax);
+    if (rm_render_transform_glsl(stage, (uint32_t)code, h, si->msl, (uint32_t)strlen(si->msl), &out, &n) > 0 && out) {
+        free(si->msl);
+        si->msl = out;
+    }
+}
+
 static void compile_program(void *arg) {
     Prog *p = arg;
     uint64_t t0 = plat_now_ns();
     size_t nv = 0, nf = 0;
-    uint32_t *sv = vk_glsl_to_spirv(p->vi->msl, STAGE_VERTEX, "vs", &nv);
+    if (runtime_mods_loaded_count()) {
+        shader_transform(p->vi, p->code[0], p->cmax[0], RM_SHADER_VERTEX);
+        shader_transform(p->fi, p->code[1], p->cmax[1], RM_SHADER_FRAGMENT);
+    }
+    bool mod_applied = false;
+    uint32_t *sv = compile_modded_shader(p->vi->msl, STAGE_VERTEX, 0,
+        rm_shader_enabled() ? code_hash(p->code[0], p->cmax[0], 0) : 0, "vs", &nv, &mod_applied);
     const char *fsrc = p->fi->msl;
     char *alpha_src = scene_alpha_reject(p, fsrc);
     if (alpha_src) fsrc = alpha_src;
@@ -3029,6 +3228,27 @@ static void compile_program(void *arg) {
         }
     }
     uint64_t fs_hash = prog_fs_hash(p);
+    char material_path[128];
+    if (sv && g_config.material_export668 &&
+        strstr(p->fi->msl,"layout(location = 0) out vec4 c0;")) {
+        mkdir("material_shader_export",0755);
+        snprintf(material_path,sizeof material_path,"material_shader_export/%016llx.glsl",(unsigned long long)fs_hash);
+        FILE *dump=fopen(material_path,"wb");
+        if (dump) { fputs(p->fi->msl,dump); fclose(dump); }
+    }
+    uint32_t *material_words=NULL;
+    if (sv && !over && g_config.material668) {
+        snprintf(material_path,sizeof material_path,"material_shaders/%016llx.glsl",(unsigned long long)fs_hash);
+        char *effect=material_read668(material_path);
+        if (effect) {
+            char *replacement=material_wrap668(fsrc,effect);
+            if (replacement) material_words=vk_glsl_to_spirv(replacement,STAGE_FRAGMENT,material_path,&nf);
+            LOG("[material] %016llx %s\n",(unsigned long long)fs_hash,
+                material_words?"loaded":"rejected, using original shader");
+            free(replacement);
+            free(effect);
+        }
+    }
     // Preserve sample taps and full precision. Optimize only these audited,
     // side-effect-free post-process fragments; never a depth/prepass vertex pair.
     bool post_opt = sv && !over && !p->fkey.hdr && !p->fi->writes_depth &&
@@ -3058,17 +3278,18 @@ static void compile_program(void *arg) {
         !strstr(fsrc, "atomic") && !strstr(fsrc, "imageStore") && !strstr(fsrc, "subgroupShuffle") &&
         (fs_hash == 0x62242c993888bfc5ull || fs_hash == 0x8212ad139cc8439bull ||
          fs_hash == 0x204ce396d2289dccull || fs_hash == 0xcc5fed37759db468ull);
-    uint32_t *sf = (post_opt || scene_opt || mapped_opt || cutout_opt) ? vk_glsl_optimized_fragment(fsrc, &nf) : NULL;
+    uint32_t *sf = material_words ? material_words : (post_opt || scene_opt || mapped_opt || cutout_opt) ? vk_glsl_optimized_fragment(fsrc, &nf) : NULL;
     if (sf && cutout_opt) LOG("[cutout-opt360] optimized scene fragment %016llx\n", (unsigned long long)fs_hash);
     if (sf && !cutout_opt) LOG("[%s] optimized fragment %016llx\n", mapped_opt ? "mapped-opt359" : scene_opt ? "scene-opt354" : "post-opt352",
                 (unsigned long long)fs_hash);
-    if (!sf && sv) sf = vk_glsl_to_spirv(fsrc, STAGE_FRAGMENT, p->fkey.hdr ? "fs_hdr" : "fs", &nf);
+    if (!sf && sv) sf = compile_modded_shader(fsrc, STAGE_FRAGMENT, 0,
+        rm_shader_enabled() ? code_hash(p->code[1], p->cmax[1], 1) : 0, "fs", &nf, &mod_applied);
     // These fragment programs appear in the main scene with read-only depth.
     // Preserve the original module for any pipeline that can change depth or stencil.
     // Alternative for the exact full-screen premultiplied-alpha composite.
     // Descriptor set 2 supplies the scene that the original copy would load.
     // Original NVN descriptors and translated arithmetic remain unchanged.
-    if (sf && !over && !p->fkey.hdr && !p->fkey.alpha_func && !p->fkey.alpha_coverage &&
+    if (sf && !material_words && !over && !p->fkey.hdr && !p->fkey.alpha_func && !p->fkey.alpha_coverage &&
         !p->fkey.rt_kind[0] && fs_hash == 0x2d36c4974f295e8dull &&
         !p->fi->uses_discard && !p->fi->writes_depth && !p->fi->uses_gmem_store) {
         const char *main_fn = strstr(fsrc, "void main(");
@@ -3095,7 +3316,7 @@ static void compile_program(void *arg) {
             }
         }
     }
-    if (sf && !over && !p->fkey.hdr && !p->fkey.alpha_coverage && !p->fi->writes_depth && !p->fi->uses_gmem_store &&
+    if (sf && !material_words && !over && !p->fkey.hdr && !p->fkey.alpha_coverage && !p->fi->writes_depth && !p->fi->uses_gmem_store &&
         (fs_hash == 0x0f657fd6e59ae478ull || fs_hash == 0x53967f46d4dbd009ull ||
          fs_hash == 0x790b8328ac131b3aull || fs_hash == 0x88e270e17d90ebc6ull ||
          fs_hash == 0x531fc64114a2bee8ull || fs_hash == 0x6675f69308d36436ull || fs_hash == 0xa958c28b02c01a15ull ||
@@ -3505,7 +3726,7 @@ static void prewarm_translate(void *arg) {
     while (!progcache_ready) pthread_cond_wait(&progcache_cond, &progcache_lock);
     pthread_mutex_unlock(&progcache_lock);
     Prog *p = NULL;
-    if (progcache_on) {
+    if (progcache_on && !runtime_mods_loaded_count()) {
         ShaderKey vkey = {0}, fkey = {0};  // (as draw() makes them)
         vkey.glsl = fkey.glsl = 1;
         vkey.flip_y = fkey.flip_y = nvn_window_origin() == 0;
@@ -3571,10 +3792,10 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey) {
     for (int i = 0; i < 2; i++) {
         code[i] = np->stages[i].code_addr;
         cmax[i] = np->stages[i].const_offset ? np->stages[i].const_offset : 0x10000;
-        if (progcache_on) chash[i] = code_hash(code[i], cmax[i], i);
+        if (progcache_on && !runtime_mods_loaded_count()) chash[i] = code_hash(code[i], cmax[i], i);
     }
     Prog *p = NULL;
-    if (progcache_on) {
+    if (progcache_on && !runtime_mods_loaded_count()) {
         ck = prog_content_key(chash, vkey, fkey);
         pthread_mutex_lock(&progcache_lock);
         Prog **c = progcache_slot(ck, true);
@@ -3952,6 +4173,7 @@ static void plist_hdr_check(void) {}
 
 static void plist_drain(void) {
     scene_tick642();
+    romfs_trace_tick(plat_now_ns(), presence_scene642());
     plist_hdr_check();
     if (!atomic_load(&plist_qpending)) return;
     pthread_mutex_lock(&plist_lock);
@@ -4461,6 +4683,11 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         menulearn_piece((const float *)G2H((uint32_t)r.addr));
         // Detect the loading backdrop even at 16:9 and with HUD relocation disabled.
         const float *piece = (const float *)G2H((uint32_t)r.addr);
+        // Same map frame as ui_meownster_pass, before any aspect-ratio adjustments.
+        if (fabsf(piece[14]-105.f)<.5f && piece[12]==215.f && piece[13]==0.f) {
+            extern void return_map_seen744(void);
+            return_map_seen744();
+        }
         if (fabsf(piece[14] - 110.0f) < 0.5f) {
             static uint64_t loading_frame = UINT64_MAX;
             static HudLoadingPass loading_detection;
@@ -4617,7 +4844,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         bool modal512=!dialog518 && village512 && menuptr_town_modal512() &&
             vp512[14]>=95 && vp512[14]<=109 && fabsf(vp512[0])<1200 && fabsf(vp512[5])<690 &&
             !(fabsf(vp512[12])<1 && fabsf(vp512[13])<1);
-        bool panel516=list517 && !hub512 && !modal512 && village_panel_piece517(vp512);
+        bool panel516=list517 && !npc_strip701(vp512[12],vp512[13],vp512[14]) && !hub512 && !modal512 && village_panel_piece517(vp512);
         if(panel516 && fabsf(vp512[14]-97.f)<.5f)touch_hud_menu();
         bool mealPiece519=mealActive519 && vp512[14]>=90 && vp512[14]<110 &&
             vp512[12]>=-8 && vp512[12]<=1300 && vp512[13]>=-8 && vp512[13]<=540 &&
@@ -4665,7 +4892,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 fabsf(q[0])<650 && fabsf(q[5])<530;
             bool right449=style449 && x>=850 && x<=1272 && y>=40 && y<=534 &&
                 fabsf(q[0])<650 && fabsf(q[5])<530;
-            bool keeperPiece=move428==24 && x>=0 && x<=1280 && y>=12 && (y<596 || sheet590) &&
+            bool keeperPiece=move428==24 && !npc_strip701(x,y,q[14]) && x>=0 && x<=1280 && y>=12 && (y<596 || sheet590) &&
                 q[14]>=90 && q[14]<=110 && fabsf(q[0])<650 && fabsf(q[5])<540;
             if(keeperPiece && fabsf(q[14]-97.f)<.5f)touch_hud_menu();
             bool piece=keeperPiece || panel459 || right449 || prompt_piece || hint434 || sets436 || (
@@ -5552,6 +5779,94 @@ static void trace_draw(Prog *pr, const PipeKey *k, bool indexed, uint32_t count,
     }
 }
 
+static VkDescriptorSetLayout fxaa_set_layout;
+static VkPipelineLayout fxaa_layout;
+
+static VkPipeline fxaa_pipeline(VkRenderPass rp) {
+    static struct { VkRenderPass rp; VkPipeline p; } tab[8];
+    static int n;
+    for (int i = 0; i < n; i++) if (tab[i].rp == rp) return tab[i].p;
+    if (!fxaa_layout) {
+        VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+        VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b};
+        VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &li, NULL, &fxaa_set_layout));
+        VkPipelineLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
+                                         .pSetLayouts = &fxaa_set_layout};
+        VK_CHECK(vkCreatePipelineLayout(g_vk.dev, &ci, NULL, &fxaa_layout));
+    }
+    VkPipelineShaderStageCreateInfo stages[2] = {
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
+         .module = vk_builtin_shader("resolve.vert"), .pName = "main"},
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .module = vk_builtin_shader("fxaa.frag"), .pName = "main"}};
+    VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+                                                 .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    VkPipelineViewportStateCreateInfo vs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1,
+                                            .scissorCount = 1};
+    VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                                                 .polygonMode = VK_POLYGON_MODE_FILL, .lineWidth = 1};
+    VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                                               .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineColorBlendAttachmentState att = {.colorWriteMask = 0xF};
+    VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+                                              .attachmentCount = 1, .pAttachments = &att};
+    VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2,
+                                           .pDynamicStates = dyn};
+    VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2,
+                                       .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+                                       .pViewportState = &vs, .pRasterizationState = &rs, .pMultisampleState = &ms,
+                                       .pColorBlendState = &cb, .pDynamicState = &dy, .layout = fxaa_layout, .renderPass = rp};
+    VkPipeline p = VK_NULL_HANDLE;
+    if (vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p) != VK_SUCCESS) LOG("[vk] FXAA pipeline failed\n");
+    if (n < 8) tab[n].rp = rp, tab[n++].p = p;
+    return p;
+}
+
+static bool fxaa_311(NvnTexture *src) {
+    NvnTexture *dt = st.rt.color[0];
+    TexBackend *s = vk_tex(src, false), *d = vk_tex(dt, true);
+    if (s->samples != 1 || d->samples != 1) return false;
+    vk_end_pass();
+    st.rt_dirty = true;
+    vk_ms_resolve(s);
+    vk_ms_resolve(d);
+    bool has = st.rt.has_cview[0];
+    VkImageView sv = vk_view(src, NULL, false, false, TEXTYPE_2D), dv = vk_view(dt, &st.rt.cview[0], has, true, TEXTYPE_2D);
+    VkFormat f = has && (st.rt.cview[0].setmask & 4) && vk_format(dt->format) == d->format ? vk_format(st.rt.cview[0].format)
+                                                                                           : d->format;
+    VkRenderPass rp = vk_render_pass(&f, 1, VK_FORMAT_UNDEFINED, 1);
+    VkPipeline p = sv && dv ? fxaa_pipeline(rp) : VK_NULL_HANDLE;
+    if (!p) return false;
+    d->ms_valid = false;
+    renderer_mark_gpu_owned(dt);
+    uint32_t lv = has && (st.rt.cview[0].setmask & 1) ? st.rt.cview[0].base_level : 0;
+    uint32_t w = level_extent(d->width, lv), h = level_extent(d->height, lv);
+    VkCommandBuffer cb = vk_cmd();
+    vk_full_barrier(cb);
+    VkDescriptorSet set = vk_alloc_set(fxaa_set_layout);
+    VkDescriptorImageInfo ii = {vk_default_sampler(true), sv, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet wr = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0, .descriptorCount = 1,
+                               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
+    vkUpdateDescriptorSets(g_vk.dev, 1, &wr, 0, NULL);
+    VkRect2D area = {{0, 0}, {w, h}};
+    VkRenderPassBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp,
+                                .framebuffer = vk_framebuffer(rp, &dv, 1, w, h), .renderArea = area};
+    vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, fxaa_layout, 0, 1, &set, 0, NULL);
+    VkViewport vp = {0, 0, (float)w, (float)h, 0, 1};
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdSetScissor(cb, 0, 1, &area);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    vkCmdEndRenderPass(cb);
+    gp_mark("  FXAA 3.11");
+    ss_forget();
+    stat_draws++;
+    return true;
+}
+
 // FXAA 3.11 (FXAAMode = 3_11): the game's FXAA pass draws shaders.c "fxaa.frag" instead, from the same input into the
 // same target. False: not possible, the game's own pass draws.
 // FXAA off (settings): the game's FXAA pass (recognised by its shader) copies its input instead; FXAAMode = 3_11 draws
@@ -5562,12 +5877,13 @@ static bool fxaa_skipped(Prog *pr) {
         aa_pass_frame = g_present_count;  // (menus: full_picture)
         gp_next_note = " (FXAA)";
     }
-    bool fxaa_311_on = false;
+    bool fxaa_311_on = config_live_fxaa() && config_live_fxaa_mode() == FXAA_311;
     if ((config_live_fxaa() && !fxaa_311_on) || prog_fs_hash(pr) != FXAA_FS_HASH || pr->fi->ntex != 1 || !st.rt.ncolor ||
         !st.rt.color[0])
         return false;
     NvnTexture *src = shader_texture_object(1, &pr->fi->tex[0]);
     if (!src || src == st.rt.color[0]) return false;
+    if (fxaa_311_on) return fxaa_311(src);
 
     TexRef s = {.tex = (uint64_t)(uintptr_t)src}, d = {.tex = (uint64_t)(uintptr_t)st.rt.color[0]};
     if (st.rt.has_cview[0]) d.view = st.rt.cview[0], d.has_view = 1;
@@ -6038,7 +6354,7 @@ static bool full_post_quad(Prog *pr, CmdRec *r, bool indexed) {
     if ((pr->chash[0] != 0x911f96055903964full && pr->chash[0] != 0x652b5919fe69417aull) ||
         indexed || r->x[0] != 5 || r->x[2] != 4 || r->x[4] > 1 ||
         g_low_hud_on || g_hdr_out || g_vk.msaa != 1 || g_dump_active ||
-        forge_plugins_have_nvn_render() || fixed_mhgu_glsl_override() ||
+        forge_plugins_have_nvn_render() || g_config.material668 || fixed_mhgu_glsl_override() ||
         (pr->chash[0] != 0x911f96055903964full && pr->chash[0] != 0x652b5919fe69417aull) ||
         pr->vi->attr_mask != 1 || pr->fi->uses_discard || pr->fi->writes_depth ||
         pr->fi->uses_gmem_store || pr->vi->uses_gmem_store ||
@@ -6075,7 +6391,7 @@ static bool feedback_or_copy_quad(Prog *pr, CmdRec *r, bool indexed, bool scene)
     if (prog_fs_hash(pr) != (scene ? 0x2d36c4974f295e8dull : 0xacab545551232f35ull) ||
         indexed || r->x[0] != 5 || r->x[2] != 4 || r->x[4] > 1 ||
         g_low_hud_on || g_hdr_out || g_vk.msaa != 1 || g_dump_active ||
-        forge_plugins_have_nvn_render() || fixed_mhgu_glsl_override() ||
+        forge_plugins_have_nvn_render() || g_config.material668 || fixed_mhgu_glsl_override() ||
         pr->chash[0] != (scene ? 0x652b5919fe69417aull : 0x911f96055903964full) || pr->vi->attr_mask != 1 ||
         pr->fi->uses_discard || pr->fi->uses_gmem_store || pr->vi->uses_gmem_store ||
         pr->fkey.hdr || pr->fkey.alpha_func || pr->fkey.alpha_coverage ||
@@ -6345,7 +6661,7 @@ static void draw_body_impl(CmdRec *r, bool indexed) {
     if (!in_pass && !indexed && mode == 5 && r->x[2] == 4 && !nfeedback &&
         st.rt.ncolor == 1 && st.rt.color[0] && !st.rt.depth && !st.rt.has_cview[0] &&
         g_vk.msaa == 1 && !g_hdr_out && !g_low_hud_on && !g_dump_active &&
-        !fkey.hdr && !pr->fi->uses_discard && !fixed_mhgu_glsl_override()) {
+        !fkey.hdr && !pr->fi->uses_discard && (!g_config.material668 && !fixed_mhgu_glsl_override())) {
         uint64_t fs = prog_fs_hash(pr);
         if (fs == BLOOM_FIRST_FS_HASH || fs == 0x615c0c9b0abbc6b6ull ||
             (experiment && fs == 0x39bb9565677735a6ull && !trace_active && !gp_active)) {
@@ -6455,6 +6771,21 @@ static void draw_body_impl(CmdRec *r, bool indexed) {
     bool has_depth = pass_depth != VK_FORMAT_UNDEFINED && pass_depth != VK_FORMAT_S8_UINT;
     bool has_stencil = pass_depth == VK_FORMAT_D24_UNORM_S8_UINT || pass_depth == VK_FORMAT_D32_SFLOAT_S8_UINT || pass_depth == VK_FORMAT_S8_UINT;
     k.depth_test = st.ds[0] && has_depth;
+    if (g_config.material_export668 && k.depth_test && st.rt.ncolor) {
+        // First actual depth-tested draw per shader, independent of prewarming.
+        static uint64_t seen[8192];
+        uint64_t hash=prog_fs_hash(pr);
+        size_t index=(size_t)hash % (sizeof(seen)/sizeof(*seen));
+        for (size_t probe=0;hash && probe<sizeof(seen)/sizeof(*seen);++probe) {
+            if (seen[index]==hash) break;
+            if (!seen[index]) {
+                seen[index]=hash;
+                LOG("[material] scene shader %016llx\n",(unsigned long long)hash);
+                break;
+            }
+            index=(index+1) % (sizeof(seen)/sizeof(*seen));
+        }
+    }
     k.depth_write = k.depth_test && st.ds[1];
     k.depth_op = (uint8_t)(k.depth_test ? compare_fn(st.ds[2]) : VK_COMPARE_OP_ALWAYS);
     k.stencil_test = st.ds[3] && has_stencil;
@@ -6940,6 +7271,8 @@ static void draw_body_impl(CmdRec *r, bool indexed) {
     feedback_rotated_target = NULL;
     feedback_rotated_snapshot = NULL;
     if (k.depth_write) grass_shadow_drawn(r, indexed, prog_fs_hash(pr));  // (tall grass: its main pass, grass_depth_laid)
+    if (scene_pass.color && k.depth_test && (k.depth_op == VK_COMPARE_OP_LESS || k.depth_op == VK_COMPARE_OP_LESS_OR_EQUAL))
+        scene_pass_draw(&scene_pass, k.write_mask[0], k.depth_write, k.blend_on & 1);
     stat_draws++;
     if (band && !(cascade_proof.checked & band)) check_cascade_depth(band);
 }
@@ -7279,7 +7612,7 @@ static void copy_texture(const TexRef *src, const TexRef *dst, uint64_t flags) {
     renderer_mark_gpu_owned(dt);
     if (copy_feature_enabled(true) && !flags &&
         !g_low_hud_on && !g_hdr_out && g_vk.msaa == 1 &&
-        !forge_plugins_have_nvn_render() && !fixed_mhgu_glsl_override() &&
+        !forge_plugins_have_nvn_render() && (!g_config.material668 && !fixed_mhgu_glsl_override()) &&
         !src->has_view && !dst->has_view &&
         !memcmp(src->region, whole, sizeof whole) && !memcmp(dst->region, whole, sizeof whole) &&
         s != d && s->image != d->image && s->format == VK_FORMAT_R8G8B8A8_UNORM &&

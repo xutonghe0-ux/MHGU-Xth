@@ -4,6 +4,8 @@
 #include <dirent.h>
 #include <strings.h>
 #include "encyclopedia.h"
+#include "runtime_mod_ui.h"
+#include "runtime_mod.h"
 #ifndef __ANDROID__
 #include "cloud_ui.h"
 #endif
@@ -53,10 +55,11 @@
 extern "C" SDL_Window *ui_window(void);  // (ui.c: the main window, global C linkage)
 
 namespace {
-enum class View { Main, Keep566, Keyboard, CloseChanges, Exit, Restart, Reset, Move, Conflicts, KeyCapture, Keybinds, Actions, TouchButtons, TouchFunctions, Gesture556, Group592, Pick592, DualScreen, MinimalOps, TouchTemplates, TemplateDetail, TemplateChanges, TemplateOverwrite, ComboEdit, TouchIcons, TouchIconEdit,
+enum class View { Main, RuntimeMods748, KeyboardMouse747, Keep566, Keyboard, CloseChanges, Exit, Restart, Reset, Move, Conflicts, KeyCapture, Keybinds, Actions, TouchButtons, TouchFunctions, RangedAim669, Gesture556, GesturePicker667, Group592, Pick592, DualScreen, TouchTemplates, TemplateDetail, TemplateChanges, TemplateOverwrite, ComboEdit, TouchIcons, TouchIconEdit,
                   PadList, PadMap, Format, PadBind, PadCapture, Browse, Yuzu, Room, NetworkRecomp, NetworkNative, Notice, Cloud };
 enum class Command { None, Save };
 struct Row {
+    int *strength = nullptr;
     ImU32 swatch598=0;
     std::string id, title, value;
     std::string key, help;  // its ini key (config.c g_settings; its help: config_help), or a help text of its own
@@ -120,6 +123,11 @@ struct Drag {
     bool pressed = false, moving = false;                // (moving: past the threshold, no longer a tap)
 };
 struct State {
+    bool gestureHelpOpen = false;
+    bool gestureBoardHelp = false;
+    int gestureSlot = -1, gestureAction = SW_OFF556;
+    std::string gestureTitle;
+    std::function<void(int)> gestureCommit;
     Config draft = {}, saved = {};
     bool editing = false, floating = false, advanced = false, focus_request = true, saved_notice = false;
     bool aspect_custom = false;  // the aspect row shows Custom (not one of the presets)
@@ -127,6 +135,9 @@ struct State {
     View view = View::Main;
     Command command = Command::None;
     std::string focus, error;
+    bool vibrationOpen = false;
+    bool revealVibration = false;
+    ImGuiID vibrationDrag = 0;
     std::string expanded598[2], optionHelp598;
     bool reveal598[2]={};
     void hideHelp598(){expanded598[0].clear();expanded598[1].clear();reveal598[0]=reveal598[1]=false;}
@@ -617,7 +628,7 @@ bool equal(const Config &a, const Config &b) {
     SAME(low_end);
     SAME(effects);
     SAME(upscale_filter);
-    SAME(lsfg);
+    SAME(lsfg); SAME(custom664); SAME(material668); SAME(material_export668);
     SAME(full_textures);
     SAME(shadows);
     SAME(draw_grass);
@@ -657,6 +668,9 @@ bool equal(const Config &a, const Config &b) {
     SAME(fxaa_mode);
     SAME(face_buttons);
     SAME(kbm_prompts);
+    SAME(camera_key_speed); SAME(stick_camera_smoothing); SAME(forge_scale);
+    if (memcmp(a.stick_deadzone, b.stick_deadzone, sizeof a.stick_deadzone) ||
+        strcmp(a.forge_key, b.forge_key) || strcmp(a.controller747, b.controller747)) return false;
     SAME(ldn_port);
     SAME(crossplay);
     SAME(ryu_host);
@@ -687,6 +701,7 @@ bool equal(const Config &a, const Config &b) {
     SAME(left_edge_swipe);
     SAME(left_edge_button);
     SAME(ranged_three565);
+    SAME(normal_gyro); SAME(normal_gyro_x); SAME(normal_gyro_y); SAME(normal_gyro_gain); SAME(camera_tap_l);
     SAME(gyro_y614); SAME(volume614[0]); SAME(volume614[1]); SAME(gyro_reverse613); SAME(point611); SAME(gyro611); SAME(gyro_gain611); SAME(touch_auto_r);
     SAME(touch_button_camera);
     if (memcmp(a.simple_touch_enabled, b.simple_touch_enabled, sizeof a.simple_touch_enabled) ||
@@ -723,7 +738,14 @@ bool equal(const Config &a, const Config &b) {
     SAME(voice_volume);
     SAME(noise_suppression);
     SAME(touch_vibration);
-    SAME(phone_rumble);
+    SAME(phone_rumble); SAME(monster_roar_vibration);
+    SAME(vibration_strength);
+    SAME(touch_vibration_strength);
+    SAME(monster_vibration_strength);
+    SAME(weapon_vibration_strength);
+    SAME(monster_attack_vibration);
+    SAME(weapon_extra_vibration);
+    SAME(vibration_to_gamepad);
     SAME(show_stats);
     SAME(stats_x);
     SAME(stats_y);
@@ -778,7 +800,7 @@ bool equal(const Config &a, const Config &b) {
     return true;
 }
 bool actions_dirty() { return memcmp(&acts().draft, &acts().saved, sizeof(ActProfile)) != 0; }
-bool dirty() { return changed592 || !equal(s.draft, s.saved) || mods_dirty() || cheats_dirty() || actions_dirty(); }
+bool dirty() { return changed592 || !equal(s.draft, s.saved) || mods_dirty() || cheats_dirty() || actions_dirty() || rm_ui_dirty(); }
 bool pending_text() {
     bool editing = s.view == View::Keyboard;
     for (const auto &o : s.origins)
@@ -808,6 +830,7 @@ float list_scroll() {
 }
 void push(View view, const std::string &first) {
     s.hideHelp598();
+    if (view == View::Gesture556) s.gestureBoardHelp = false;
     if (s.view == View::TouchIconEdit) touch_icons.active = false;
     s.dropdown.open = false;
     s.drag = {};
@@ -822,6 +845,7 @@ void push(View view, const std::string &first) {
 void revert566();
 void pop() {
     s.hideHelp598();
+    if (s.view == View::Gesture556) s.gestureBoardHelp = false;
     if(s.view==View::Keyboard)naming592=false;
     if(s.view==View::Keep566)revert566();
     if (s.view == View::TouchIconEdit) touch_icons.active = false;
@@ -845,8 +869,20 @@ void pop() {
     s.error.clear();
     ImGui::ClearActiveID();
 }
+
+static void pickerOutsideBack() {
+    if (s.view != View::GesturePicker667 || s.swallow || s.dropdown.open) return;
+    if (!ImGui::IsMouseClicked(ImGuiMouseButton_Left)) return;
+    const ImVec2 point = ImGui::GetMousePos();
+    if (!ImGui::IsMousePosValid(&point) || ImGui::GetCurrentWindow()->Rect().Contains(point)) return;
+    s.gestureHelpOpen = false;
+    s.swallow = true;
+    pop();
+}
+
 void first_page(int page) {
     s.hideHelp598();
+    s.gestureBoardHelp = false;
     touch_icons.active = false;
     s.dropdown.open = false;
     s.drag = {};
@@ -860,6 +896,7 @@ void first_page(int page) {
     s.error.clear();
 }
 void discard() {
+    rm_ui_discard();
     s.draft = s.saved;
     s.aspect_custom = false;
     acts().draft = acts().saved;
@@ -923,6 +960,26 @@ void finish_editor_touch_functions(bool *open) {
             s.error = tr("Could not stage button behavior settings.");
             return;
         }
+        // These controls are shared by all weapon layouts. Save only their
+        // global values here and let the layout editor commit preset edits.
+        Config global = config_editable();
+        if (global.normal_gyro != s.draft.normal_gyro ||
+            global.normal_gyro_x != s.draft.normal_gyro_x ||
+            global.normal_gyro_y != s.draft.normal_gyro_y ||
+            global.normal_gyro_gain != s.draft.normal_gyro_gain ||
+            global.camera_tap_l != s.draft.camera_tap_l) {
+            global.normal_gyro = s.draft.normal_gyro;
+            global.normal_gyro_x = s.draft.normal_gyro_x;
+            global.normal_gyro_y = s.draft.normal_gyro_y;
+            global.normal_gyro_gain = s.draft.normal_gyro_gain;
+            global.camera_tap_l = s.draft.camera_tap_l;
+            char error[512];
+            if (!config_save(&global, error, sizeof error)) {
+                SDL_Log("[panel] save camera controls: %s\n", error);
+                s.error = settings_text(s.draft.language, error);
+                return;
+            }
+        }
         touch_buttons_from_editor = false;
         *open = false;
         return;
@@ -975,7 +1032,12 @@ void ask_close(bool *open) {
         if (s.error.empty()) *open = false;
         return;
     }
-    if (touch_buttons_from_editor && s.view == View::Gesture556) { pop(); return; }
+    if (s.view == View::Gesture556 && s.gestureBoardHelp) {
+        s.gestureBoardHelp = false;
+        focus("gesture-help");
+        return;
+    }
+    if (s.view == View::RangedAim669 || s.view == View::GesturePicker667 || (touch_buttons_from_editor && s.view == View::Gesture556)) { pop(); return; }
     if (touch_buttons_from_editor && s.view == View::TouchFunctions) {
         finish_editor_touch_functions(open);
         return;
@@ -1681,6 +1743,23 @@ void begin_pad_capture(int action, int slot) {
 }
 // The PadBind submenu: one row per action, three slots each (key name; empty: a dark diamond)
 void pad_bind_rows(std::vector<Row> &r) {
+    Config &c = s.draft;
+    action(r, "pad.auto747", "手柄设备 · 自动", [] { s.draft.controller747[0] = 0; });
+    if (!*c.controller747) r.back().value = "已选";
+    int count = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&count);
+    for (int i = 0; i < count; ++i) {
+        char guid[33];
+        SDL_GUIDToString(SDL_GetGamepadGUIDForID(ids[i]), guid, sizeof guid);
+        const char *name = SDL_GetGamepadNameForID(ids[i]);
+        action(r, "pad.device747." + std::to_string(i), name ? name : "手柄",
+               [key = std::string(guid)] { SDL_strlcpy(s.draft.controller747, key.c_str(), sizeof s.draft.controller747); });
+        if (!strcmp(c.controller747, guid)) r.back().value = "已选";
+    }
+    SDL_free(ids);
+    number(r, "pad.left747", "左摇杆死区（%）", &c.stick_deadzone[0], 0, 40);
+    number(r, "pad.right747", "右摇杆死区（%）", &c.stick_deadzone[1], 0, 40);
+    add_bool(r, "pad.smooth747", "右摇杆镜头平滑", &c.stick_camera_smoothing, ini("StickCameraSmoothing"));
     header(r, "padbind.hint", tr("Tap a slot, then press a controller button within 4 seconds; no press clears the slot. Save writes it, \u00d7 discards."));
     for (int a = 0; a < PAD_ACTIONS; a++) {
         Row row;
@@ -2579,7 +2658,7 @@ void reset_section() {
         c.render_h = f.render_h;
         c.render_scale = f.render_scale;
         c.upscale_filter = f.upscale_filter;
-        c.lsfg = f.lsfg;
+        c.lsfg = f.lsfg; c.custom664=f.custom664; c.material668=f.material668; c.material_export668=f.material_export668;
         c.aspect_ratio = f.aspect_ratio;
         c.fov = f.fov;
         c.ui_anchor = f.ui_anchor;
@@ -2664,6 +2743,8 @@ void reset_section() {
         c.left_edge_swipe = f.left_edge_swipe;
         c.left_edge_button = f.left_edge_button;
         c.ranged_three565 = 0;
+        c.normal_gyro=f.normal_gyro; c.normal_gyro_x=f.normal_gyro_x; c.normal_gyro_y=f.normal_gyro_y;
+        c.normal_gyro_gain=f.normal_gyro_gain; c.camera_tap_l=f.camera_tap_l;
         c.gyro_y614=f.gyro_y614;memcpy(c.volume614,f.volume614,sizeof c.volume614);c.gyro_reverse613=f.gyro_reverse613;c.point611=f.point611; c.gyro611=f.gyro611; c.gyro_gain611=f.gyro_gain611;
         c.touch_auto_r = f.touch_auto_r;
         c.touch_button_camera = f.touch_button_camera;
@@ -2675,7 +2756,14 @@ void reset_section() {
         c.scope_speed_x = f.scope_speed_x; c.scope_speed_y = f.scope_speed_y;
         c.touch_opacity = f.touch_opacity;
         c.touch_vibration = f.touch_vibration;
-        c.phone_rumble = f.phone_rumble;
+        c.phone_rumble = f.phone_rumble; c.monster_roar_vibration = f.monster_roar_vibration;
+        c.vibration_strength = f.vibration_strength;
+        c.touch_vibration_strength = f.touch_vibration_strength;
+        c.monster_vibration_strength = f.monster_vibration_strength;
+        c.weapon_vibration_strength = f.weapon_vibration_strength;
+        c.monster_attack_vibration = f.monster_attack_vibration;
+        c.weapon_extra_vibration = f.weapon_extra_vibration;
+        c.vibration_to_gamepad = f.vibration_to_gamepad;
         c.lock_on = f.lock_on;
         c.persistent_lock_on = f.persistent_lock_on;
         memcpy(c.touch_show, f.touch_show, sizeof c.touch_show);
@@ -2873,7 +2961,83 @@ void cheat_rows(std::vector<Row> &r) {
         r.push_back(std::move(row));
     }
 }
+void append_runtime_mod_rows(std::vector<Row> &rows, int page) {
+    const int language = s.draft.language;
+    rm_ui_rows(page, language, [](void *ctx, const RmUiRow *u) {
+        auto &r = *(std::vector<Row> *)ctx;
+        Row row;
+        row.id = u->id;
+        row.title = u->title;
+        row.value = u->value;
+        row.help = u->help;
+        row.enabled = u->enabled != 0;
+        row.cold = u->cold != 0;
+        row.action = u->action != 0;
+        row.header = u->header != 0;
+        row.menu = u->menu != 0;
+        const std::string id = row.id;
+        if (s.view == View::RuntimeMods748 && row.header && id == "rm.manage.header")
+            return;  // the subview already displays its title
+        if (u->kind == RM_UI_FLOAT) {
+            add_number(r, id, u->title,
+                       [id]() { return rm_ui_get_float(id.c_str()); },
+                       [id](double v) { rm_ui_set_float(id.c_str(), v); },
+                       u->fmin, u->fmax, u->fstep > 0 ? u->fstep : 0.1, false, nullptr);
+            r.back().help = u->help;
+            return;
+        }
+        if (u->kind == RM_UI_TEXT) {
+            Row t;
+            t.id = id;
+            t.title = u->title;
+            t.value = u->value;
+            t.help = u->help;
+            t.enabled = u->enabled != 0;
+            t.cold = u->cold != 0;
+            const std::string title = t.title;
+            t.activate = [id, title]() {
+                keyboard(title, rm_ui_get_text(id.c_str()), RM_UI_TEXT_MAX - 1,
+                         [id](const std::string &typed, std::string &error) {
+                             if (rm_ui_set_text(id.c_str(), typed.c_str()) != 0) {
+                                 error = rm_ui_last_error();
+                                 return false;
+                             }
+                             return true;
+                         });
+            };
+            r.push_back(std::move(t));
+            return;
+        }
+        if (u->kind == RM_UI_ORDER) {
+            row.activate = [id]() { rm_ui_activate(id.c_str()); };
+            if (u->movable) row.adjust = [id](int d) { rm_ui_adjust(id.c_str(), d); };
+        } else if (row.header) {
+            // Keep report entries focusable for scrolling and reading their help with a controller.
+            if (s.view == View::RuntimeMods748 && !row.help.empty()) {
+                row.header = false;
+                row.enabled = true;
+            }
+        } else if (row.action) {
+            row.activate = [id]() { rm_ui_activate(id.c_str()); };
+        } else {
+            Row copy = row;
+            row.adjust = [id](int d) { rm_ui_adjust(id.c_str(), d); };
+            if (row.menu) {
+                std::vector<std::string> names;
+                for (int i = 0; i < u->nchoices; ++i) names.push_back(u->choices[i]);
+                const int selected = u->selected;
+                row.activate = [copy, names, selected, id]() {
+                    choices(copy, names, selected, [id](int v) { rm_ui_set_choice(id.c_str(), v); });
+                };
+            } else if (u->kind == RM_UI_BOOL) {
+                row.activate = [id]() { rm_ui_activate(id.c_str()); };
+            }
+        }
+        r.push_back(std::move(row));
+    }, &rows);
+}
 void mods_rows(std::vector<Row> &r) {
+    action(r, "mods.runtime748", "运行时模组", [] { push(View::RuntimeMods748, ""); });
     if (!mods.scan)
         start_scan();
     auto result = mods.scan;  // (the scan thread fills it; `done` says when)
@@ -2990,8 +3154,12 @@ void mods_rows(std::vector<Row> &r) {
     // Forge's menu (its plugins' settings) opens with a key (Insert): with a controller alone (an Android TV box) this
     // row is the way in. It opens over this menu, which waits under it; closing it comes back here (runtime/overlay.cpp).
     header(r, "mods.forge.header", tr("Forge plugins"));
+    number(r, "mods.forge.scale747", "Forge 菜单缩放（%）", &s.draft.forge_scale, 50, 300, 10);
+    text(r, "mods.forge.key747", "Forge 菜单快捷键", s.draft.forge_key, sizeof s.draft.forge_key,
+         *s.draft.forge_key ? s.draft.forge_key : "关闭", ini("ForgeMenuKey"));
+    r.back().help = "填写 SDL 键名，如 Insert、F8 或 F9。清空即可关闭快捷键。";
     action(r, "mods.forge", tr("Open the Forge menu"), []() { forge_requested = true; });
-    r.back().help = tr("The Forge plugins' own settings, over this menu. Cancel (the button that goes back in the game's menus) or Start + Back closes it and comes back here. On a keyboard the Forge menu key (Insert) opens and closes it.");
+    r.back().help = tr("The Forge plugins' own settings, over this menu. Cancel (the button that goes back in the game's menus) or Start + Back closes it and comes back here. The configured Forge menu key opens and closes it.");
 }
 void aspect_rows(std::vector<Row> &r) {
     static constexpr float ratios[] = {0, 16.f / 10, 16.f / 9, 21.f / 9, 64.f / 27,
@@ -3200,6 +3368,12 @@ std::vector<Row> main_rows() {
         add_choice(r, "upscalefilter", tr("Upscale filter"), c.upscale_filter ? 1 : 0,
                    {tr("Smooth"), tr("Sharp (nearest)")}, [](int v) { s.draft.upscale_filter = v; }, ini("UpscaleFilter"));
         r.back().help = tr("How a 3D picture below 100% is scaled up to the screen. Sharp keeps each pixel crisp.");
+        add_bool(r,"custom664","自定义 GLSL / ReShade FX",&c.custom664,ini("CustomShader"));
+        r.back().help="在 mhgurecomp.ini 同目录放置 custom.glsl 或 custom.fx，优先 GLSL。支持单通道调色，保存后下次启动生效。仅使用可信文件。";
+        add_bool(r,"material668","自定义场景材质 Shader",&c.material668,ini("MaterialShaders"));
+        r.back().help="读取游戏目录 material_shaders 中按 Shader 哈希命名的 .glsl。保存后下次启动生效。";
+        add_bool(r,"material.export668","导出场景 Shader",&c.material_export668,ini("ExportMaterialShaders"));
+        r.back().help="下次启动后将原始 GLSL 导出到 material_shader_export。日志记录正在绘制的场景 Shader 哈希。";
         add_bool(r, "lsfg", "LSFG 2× 插帧（实验）", &c.lsfg, ini("LSFG"));
         r.back().help = "使用玩家自行导入的模型生成一个中间帧。开启后按设置中的基础帧率申请两倍屏幕刷新率，例如 60 帧请求 120Hz。模型可用时，实际基础帧率上限限制为屏幕刷新率的一半，120Hz 时最高约 60 帧基础加约 60 帧生成，避免把基础 120 帧再翻倍到 240。此限制不写入玩家配置，关闭后恢复原上限。若系统限制应用为 60Hz，只能约 30→60。支持宽屏，光流计算不超过 960×540。Google 显示定时可用时由显示队列间隔调度，避免重复 CPU 等待。可能增加延迟、发热及原生 HUD 变形，Xth 触控覆盖层后绘制。";
         r.back().help += "\n60 帧及以上且屏幕达到 100Hz 时，中间帧按比例降低至最多 1280×720，光流最多 640×360，真实帧保留原分辨率。中间帧可能变软、出现运动伪影。呈现间隔按基础帧率目标计算，避免降帧后持续沿用慢速间隔。额外已提交数量不代表物理屏幕实际显示数量。设备提供同一图形队列族的第二条队列时，插帧的屏幕呈现由独立线程处理，最多一项执行、一项等待。不支持时沿用同步呈现。该调整不保证稳定 120 帧，并可能有至多两个呈现请求的排队。";
@@ -3216,6 +3390,11 @@ std::vector<Row> main_rows() {
         add_bool(r, "fill", "Fill the screen", &c.fill_screen, ini("FillScreen"));
         break;
     case 1:
+        add_choice(r, "fxaa747", "FXAA 抗锯齿", c.fxaa ? (c.fxaa_mode == FXAA_311 ? 2 : 1) : 0,
+                   {tr("Off"), "原版 FXAA", "FXAA 3.11"}, [](int v) {
+                       s.draft.fxaa = v != 0;
+                       s.draft.fxaa_mode = v == 2 ? FXAA_311 : FXAA_ORIGINAL;
+                   }, ini("FXAAMode"));
     add_choice(r, "aniso", "Anisotropic filtering", c.aniso >= 16 ? 4 : c.aniso >= 8 ? 3 : c.aniso >= 4 ? 2 : c.aniso >= 2 ? 1 : 0,
                {tr("Off"), "2x", "4x", "8x", "16x"}, [](int v) { c.aniso = 1 << v; }, ini("AnisotropicFiltering"));
 
@@ -3380,7 +3559,7 @@ std::vector<Row> main_rows() {
         add_choice(r, "mouse.capture", "Mouse capture", c.mouse_capture, {tr("Click"), tr("Hunt")},
                    [](int v) { c.mouse_capture = v; }, ini("MouseCapture"));
 #endif
-        add_choice(r, "touch", "Touch controls", c.touch_controls,
+        add_choice(r, "touch", "触控按键显示/隐藏", c.touch_controls,
                    {tr("Auto"), tr("On"), tr("Off")},
                    [](int v) { c.touch_controls = v; }, ini("Controls"));
         add_choice(r, "touch.hud", "Move the HUD for touch",
@@ -3389,7 +3568,34 @@ std::vector<Row> main_rows() {
                    [](int v) { c.touch_hud = v; },
                    ini("MoveHUD"));
         add_bool(r, "touch.vibration", "Vibrate on touch", &c.touch_vibration, ini("Vibration"));
-        add_bool(r, "phone.rumble", "Game rumble on the phone", &c.phone_rumble, ini("PhoneRumble"));
+        header(r, "vibration.header", "震动");
+        add_bool(r, "phone.rumble", "游戏原生震动", &c.phone_rumble, ini("PhoneRumble"));
+        if (c.phone_rumble)
+            add_bool(r, "vibration.roar", "怪物吼叫震动", &c.monster_roar_vibration, ini("MonsterRoarVibration"));
+        add_bool(r, "vibration.monster_attack_vibration", "Monster attack warning vibration", &c.monster_attack_vibration, ini("MonsterAttackVibration"));
+        add_bool(r, "vibration.weapon_extra_vibration", "Extra weapon vibration", &c.weapon_extra_vibration, ini("WeaponExtraVibration"));
+        add_bool(r, "vibration.vibration_to_gamepad", "Route phone vibration to controller", &c.vibration_to_gamepad, ini("VibrationToGamepad"));
+        action(r, "vibration.strength", "震动强度（%）", [] {
+            s.vibrationOpen = !s.vibrationOpen;
+            s.revealVibration = s.vibrationOpen;
+        });
+        r.back().value = s.vibrationOpen ? "收起" : "展开";
+        r.back().help = "分别调整四类震动。100% 为原始强度，0% 关闭该类震动。";
+        if (s.vibrationOpen) {
+            auto strengthRow = [&](const char *id, const char *title, int *value, const char *help) {
+                number(r, id, title, value, 0, 200, 1);
+                r.back().strength = value;
+                r.back().help = help;
+            };
+            strengthRow("vibration.game", "游戏原生震动强度", &c.vibration_strength,
+                        "调整游戏原生震动的强度。");
+            strengthRow("vibration.touch", "触控震动强度（%）", &c.touch_vibration_strength,
+                        "调整点按、滑动、长按和聊天按钮拖动提示的震动强度。");
+            strengthRow("vibration.monster", "怪物攻击预警震动强度", &c.monster_vibration_strength,
+                        "调整怪物攻击和轰龙吼叫预警的震动强度。");
+            strengthRow("vibration.weapon", "武器优化补充震动强度", &c.weapon_vibration_strength,
+                        "调整大剑、太刀、长枪和重弩的补充震动强度。");
+        }
 #ifndef __ANDROID__
         action(r, "keybinds", tr("Keybinds"), []() { push(View::Keybinds, "bind.0"); });
         r.back().help = tr("The keys and mouse buttons for the Switch controller's buttons, for moving and for the item bar, and the chat key.");
@@ -3398,9 +3604,7 @@ std::vector<Row> main_rows() {
         add_bool(r, "menu.chord", "Plus + Minus opens this menu", &c.menu_chord, ini("MenuChord"));
         r.back().help = tr("Pressing Plus and Minus together (Start + Back on a controller) opens this menu. Turn it off to keep that combination for the game or a cheat, for example when you play with a keyboard and mouse. F1 still opens the menu.");
 #endif
-        add_bool(r, "kbm.prompts", "Keyboard button prompts", &c.kbm_prompts, ini("KeyboardPrompts"));
-        action(r, "touch.simple", tr("Minimal controls"), []() { push(View::MinimalOps, "simple.0"); });
-        r.back().help = tr("Configure simple touch gestures separately for each ranged weapon type.");
+        action(r, "kbm.settings747", "键鼠", [] { push(View::KeyboardMouse747, "kbm.prompts"); });
         break;
     case 3:
         action(r, "yuzu", "房间大厅（yuzu/eden）", []() {
@@ -3430,19 +3634,17 @@ std::vector<Row> main_rows() {
         r.back().help="关闭后不能申请加入正在进行中的任务，也不接受他人中途加入自己的任务；已进入任务的玩家继续正常联机。修改后保存生效。";
         action(r, "livejoin.join", "加入正在进行中的任务", []() { quest_live_join_request(); }, c.allow_live_join != 0);
         r.back().help="支持Yuzu/eden和Recomp联机，最多四人。其他玩家先出发后，在同一集会所中点击加入；多人加入时请依次操作，等前一人进图后再加入下一人。";
-        add_bool(r, "village", "Village quests in Hub", &c.village_in_hub, ini("VillageQuestsInHub"));
         break;
     case 4: {
-        action(r, "offline.pause", pause_wanted() ? "继续游戏（离线暂停）" : "离线暂停", []() { pause_toggle(); });
         const char *per_quest =
             tr("HP multipliers for single quests, by their quest ID: in those quests they are used instead of the ones above.");
         header(r, "hub.header", tr("Hub"));
+        add_bool(r, "village", "Village quests in Hub", &c.village_in_hub, ini("VillageQuestsInHub"));
         add_bool(r, "sync", "Sync small monsters", &c.sync_small_monsters, ini("SyncSmallMonsters"));
 
         add_bool(r, "lagcomp", "Lag compensation (experimental)", &c.lag_compensation, ini("LagCompensation"));
         add_bool(r, "deviant", "Deviant quests count for all", &c.share_deviant, ini("ShareDeviantCredit"));
         add_bool(r, "urgent", "Urgent quests count for all", &c.share_urgent, ini("ShareUrgentCredit"));
-        add_bool(r, "rewards.hold", "Hold A to send items to box", &c.quest_hold_send, ini("HoldASend"));
         header(r, "hp.header", tr("Monster HP Scaling"));
         for (int i = 0; i < 4; i++)
             number(r, "hp." + std::to_string(i), std::to_string(i + 1) + " " + tr(i == 0 ? "Hunter" : "Hunters"), &c.hp.scale[i],
@@ -3599,32 +3801,6 @@ std::vector<Row> main_rows() {
     action(r, "reset", tr("Reset this tab"), []() { push(View::Reset, "dialog.cancel"); });
     return r;
 }
-void minimal_ops_rows(std::vector<Row> &r) {
-    Config &c = s.draft;
-    const char *names[] = {"Heavy bowgun", "Light bowgun", "Bow", "Prowler ranged"};
-    const char *enable_keys[] = {"SimpleHeavy", "SimpleLight", "SimpleBow", "SimpleProwlerRanged"};
-    const char *delay_keys[] = {"SimpleHeavyDelay", "SimpleLightDelay", "SimpleBowDelay", "SimpleProwlerRangedDelay"};
-    const char *distance_keys[] = {"SimpleHeavyDistance", "SimpleLightDistance", "SimpleBowDistance", "SimpleProwlerRangedDistance"};
-    for (int i = 0; i < 4; ++i) {
-        Row row;
-        row.id = "simple." + std::to_string(i);
-        row.title = tr(names[i]);
-        row.value = std::to_string(c.simple_touch_delay[i]);
-        row.second_value = std::to_string(c.simple_touch_distance[i]) + "%";
-        row.number = true;
-        row.adjust = [i](int d) { s.draft.simple_touch_delay[i] = std::clamp(s.draft.simple_touch_delay[i] + d * 5, 0, 250); };
-        row.key = delay_keys[i];
-        row.second_adjust = [i](int d) { s.draft.simple_touch_distance[i] = std::clamp(s.draft.simple_touch_distance[i] + d, 1, 20); };
-        row.toggle = c.simple_touch_enabled[i] ? 1 : 0;
-        row.toggle_action = [i]() { s.draft.simple_touch_enabled[i] = !s.draft.simple_touch_enabled[i]; };
-        row.activate = row.toggle_action;
-        row.help = i == 3
-            ? tr("While the weapon is drawn, tap a non-button area to toggle held R for hip fire. Swipe to move the camera. The number sets the tap delay. Shorter delays enable hip fire sooner but make camera swipes more likely to toggle it by mistake.")
-            : tr("While the weapon is drawn, tap a non-button area to toggle held R for hip fire. Double-tap within the configured delay to press R once for the scope. Swipe to move the camera. The number sets the tap and double-tap interval. Shorter delays enable hip fire sooner but make camera swipes more likely to toggle it by mistake.");
-        r.push_back(std::move(row));
-    }
-    action(r, "simple.back", tr("Back"), []() { pop(); });
-}
 bool save() {
     if(naming592 && s.view==View::Keyboard){accept_keyboard();return false;}
     if(s.view==View::Pick592){
@@ -3722,6 +3898,10 @@ bool save() {
     g_config.swap_screens=s.draft.swap_screens;
     config_second_display_request();
     s.saved = s.draft;
+    if (rm_ui_dirty() && rm_ui_save() != 0) {
+        s.error = rm_ui_last_error();
+        return false;
+    }
     SDL_Log("[panel] save: OK; equal=%d mods_dirty=%d cheats_dirty=%d\n",
             equal(s.draft, s.saved), mods_dirty(), cheats_dirty());
     s.saved_notice = true;
@@ -3816,39 +3996,13 @@ void touch_button_rows(std::vector<Row> &r, bool *open) {
         } else pop();
     });
 }
-static const std::vector<std::string> &gestureChoices556(){
-    static const std::vector<std::string> names={"R","L","ZR","ZL","A","B","X","Y","L3","R3","+","-",
-        "十字键上","十字键下","十字键左","十字键右","关闭","X+A","R+X+A","R+X","R+A","R+B","狩技1","狩技2","狩技3","R+A+B","RY"};
-    return names;
-}
-// Display order is independent of the persisted action numbers.
-static void swipeChoice561(std::vector<Row>&r,const char *id,const char *label,int current,int slot,
-                            std::function<void(int)> set,const char *key=nullptr){
-    auto names=gestureChoices556();
-    names.push_back("长按X+A");
-    for(auto when:{"立即触发","松手后触发"})for(auto b:{"X","A","B"})
-        names.push_back(std::string("R+左摇杆方向+")+b+"（"+when+"）");
-    names.push_back("持续按R");
-    for(auto text:{"预输入R","预输入X","预输入A","预输入X+A","预输入R+B","预输入R+X",
-                   "R+X（左右连续划动）","R+A（左右连续划动）"})names.push_back(text);
-    names.push_back("持续按ZL");
-    names.push_back("预输入X+A左摇杆");
-    names.push_back("X+A左摇杆");
-    names.push_back("陀螺仪开关");
-    names.push_back("预输入X按住");
-    names.push_back("输入X按住");
-    names.push_back("按住A连发");
-    std::vector<int> ids{SW_OFF556};
-    std::vector<std::string> shown{names[SW_OFF556]};
-    int selected=0;
-    for(int v=0;v<SW_COUNT556;v++){
-        if(v==SW_OFF556 || !swipe_allowed569(slot,v))continue;
-        if(current==v)selected=(int)ids.size();
-        ids.push_back(v);shown.push_back(names[v]);
-    }
-    add_choice(r,id,label,selected,shown,[ids,set](int pos){if((unsigned)pos<ids.size())set(ids[pos]);},key);
-}
+#include "gesture_picker667.inc"
 static void gestureRows556(std::vector<Row> &r){
+    action(r, "gesture-help", s.gestureBoardHelp ? "关闭说明" : "？", []() {
+        s.gestureBoardHelp = !s.gestureBoardHelp;
+        focus("gesture-help");
+    });
+    if (s.gestureBoardHelp) return;
     static const char *labels[]={"拔刀时X蓝圈内","拔刀时X蓝圈外","拔刀时A蓝圈内","拔刀时A蓝圈外",
         "收刀时X蓝圈内","收刀时X蓝圈外","收刀时A蓝圈内","收刀时A蓝圈外","左划动半弧圈","右划动半弧圈",
         "拔刀时Y蓝圈内","拔刀时Y蓝圈外","收刀时Y蓝圈内","收刀时Y蓝圈外"};
@@ -3856,28 +4010,41 @@ static void gestureRows556(std::vector<Row> &r){
         const std::string id="gesture."+std::to_string(i);
         swipeChoice561(r,id.c_str(),labels[i],s.draft.gesture556[i],i,
             [i](int value){s.draft.gesture556[i]=value;});
-        r.back().help="方向取自手指划动方向。按住A连发在保持触发时按20毫秒间隔重复按下A，松手立即停止；游戏识别次数受输入采样及动作窗口限制。立即触发在划入内圈时执行一次，松手后触发仅在内圈抬手时执行。勇气纳刀使用拔刀设置。预输入等待纳刀结束后出键。左右均设为连续划动时，可不松手往返触发。狩技能量未满时不出键。返回自定义触控按键页面后点击保存。";
     }
 }
 void set_touch_icon_choice(int choice);
 #include "range_menu598.inc"
-void touch_functions_rows(std::vector<Row> &r, bool *open) {
-    Config &c = s.draft;
-    header(r, "tf.head", "按键功能开/关");
-    add_choice(r, "tf.combo_window", "组合输入宽限时间", c.combo_window,
-               {tr("Lenient"), tr("Strict")}, [](int v) { s.draft.combo_window = v; }, ini("ComboInputWindow"));
-    add_bool(r, "tf.floating", "浮动左摇杆", &c.touch_floating, ini("FloatingStick"));
-    r.back().help = tr("On: the left stick appears where your finger lands. Off: it stays at the saved position.");
-    add_bool(r, "tf.simultaneous", "组合键同时输入", &c.touch_combo_simultaneous, ini("ComboSimultaneous"));
+static void rangedAimRows669(std::vector<Row> &r) {
+    Config &c=s.draft;
     add_bool(r,"tf.three565","远程R三指模式",&c.ranged_three565);
     r.back().help="使用远程武器时，按住 R 的手指只负责按键。用另一根手指划动按键外的空白区域调整准心。";
-    add_bool(r, "tf.auto_run", "拉满摇杆自动跑步", &c.touch_auto_r, ini("AutoR"));
-    swipeChoice561(r,"tf.edge_btn","右侧滑按键",c.edge_swipe?c.edge_button:SW_OFF556,-1,
-        [](int v){s.draft.edge_button=v;s.draft.edge_swipe=v!=SW_OFF556;},ini("RightEdgeButton"));
-    r.back().help="从右侧边缘向左划动。持续按R或ZL再次触发时松开。按住A连发在保持触发时按20毫秒间隔重复按下A，松手立即停止；游戏识别次数受输入采样及动作窗口限制。";
-    swipeChoice561(r,"tf.left_edge_btn","左侧滑按键",c.left_edge_swipe?c.left_edge_button:SW_OFF556,-1,
-        [](int v){s.draft.left_edge_button=v;s.draft.left_edge_swipe=v!=SW_OFF556;},ini("LeftEdgeButton"));
-    r.back().help="从左侧边缘向右划动。持续按R或ZL再次触发时松开。按住A连发在保持触发时按20毫秒间隔重复按下A，松手立即停止；游戏识别次数受输入采样及动作窗口限制。";
+    add_bool(r,"tf.point611","指哪打哪",&c.point611,ini("PointAim"));
+    r.back().help="远程武器拔出并长按 R 进入瞄准后，轻点画面空白处将准心转向该位置。不会自动射击。死锁时转动范围受目标位置限制。";
+    add_bool(r,"tf.gyro611","瞄准时陀螺仪",&c.gyro611,ini("GyroAim"));
+    r.back().help="长按 R 瞄准时，轻转手机微调视角。松开 R 后停止读取陀螺仪。需要设备配备陀螺仪。";
+    if(c.gyro611){
+        add_bool(r,"tf.reverse613","瞄准时陀螺仪X轴相反",&c.gyro_reverse613,ini("GyroReverse"));
+        r.back().help="仅反转陀螺仪的水平方向。关闭时使用默认方向。此设置随当前武器触控布局保存。";
+        add_bool(r,"tf.gyro_y614","瞄准时陀螺仪Y轴相反",&c.gyro_y614,ini("GyroReverseY"));
+        r.back().help="仅反转陀螺仪的垂直方向，和 X 轴反向可独立设置。";
+        number(r,"tf.gain611","瞄准时陀螺仪灵敏度",&c.gyro_gain611,.1f,5.f,.1f,ini("GyroGain"));
+        r.back().help="用减号和加号调整手机转动对准心的影响。默认 1.0，每次调整 0.1，范围 0.1 到 5.0。";
+    }
+    number(r, "tf.scope_y", "远程武器腰射瞄准灵敏度Y轴", &c.scope_speed_y, .1f, 5.f, .1f, ini("RangedAimSpeedY"));
+    number(r, "tf.scope_x", "远程武器腰射瞄准灵敏度X轴", &c.scope_speed_x, .1f, 5.f, .1f, ini("RangedAimSpeedX"));
+    action(r,"ranged.back",tr("Back"),[](){pop();});
+}
+void touch_functions_rows(std::vector<Row> &r, bool *open) {
+    Config &c = s.draft;
+    std::vector<Row> controls;
+    {
+    auto &r = controls;
+    add_bool(r, "tf.normal_gyro", "常态陀螺仪", &c.normal_gyro, ini("NormalGyro"));
+    if (c.normal_gyro) {
+        add_bool(r, "tf.normal_gyro_x", "常态陀螺仪X轴相反", &c.normal_gyro_x, ini("NormalGyroReverseX"));
+        add_bool(r, "tf.normal_gyro_y", "常态陀螺仪Y轴相反", &c.normal_gyro_y, ini("NormalGyroReverseY"));
+        number(r, "tf.normal_gyro_gain", "常态陀螺仪灵敏度", &c.normal_gyro_gain, .1f, 5.f, .1f, ini("NormalGyroGain"));
+    }
     // Display order is independent of persisted enum values: existing presets keep their behavior.
     const int drag_order[] = {TOUCH_DRAG_RADIUS, TOUCH_DRAG_ADAPTIVE, TOUCH_DRAG_COMBO_WINDOW, TOUCH_DRAG_HOLD_COMBO,
                               TOUCH_DRAG_CAMERA, TOUCH_DRAG_DISABLED};
@@ -3890,42 +4057,55 @@ void touch_functions_rows(std::vector<Row> &r, bool *open) {
                                          TOUCH_DRAG_CAMERA, TOUCH_DRAG_DISABLED};
                    if (value >= 0 && value < 6) s.draft.touch_button_camera = values[value];
                }, nullptr);
-    r.back().help = "长按 X 或 A 超过 400 毫秒再滑出键面，蓝圈内松手时保留原键并叠加内圈动作。长按 Y 后滑出键面先释放 Y。立即触发的动作一经执行无法撤回。勇气纳刀使用拔刀设置。预输入等待纳刀结束后出键。左右均设为连续划动时，可不松手往返触发。";
-    if(c.touch_button_camera==TOUCH_DRAG_RADIUS){
-        action(r,"tf.gestures","超范围划动组合键按键设置",[](){push(View::Gesture556,"gesture.0");});
+    r.back().help = "长按 X 或 A 超过 400 毫秒再滑出键面，蓝圈内松手时保留原键并叠加内圈动作。长按 Y 后滑出键面先释放 Y。立即触发的动作一经执行无法撤回。勇气纳刀使用拔刀设置。勇气纳刀输入先按 Y 再接招。预输入等待动作窗口开放，只发送按键。左右均设为连续划动时，可不松手往返触发。";
+    {
+        action(r,"tf.gestures","超范围划动组合键按键设置",[](){push(View::Gesture556,"gesture.0");}, c.touch_button_camera==TOUCH_DRAG_RADIUS);
         r.back().help="设置拔刀、收刀时 X、A、Y 的圈内外动作，以及半弧圈的左右划动。";
     }
+    add_choice(r, "tf.combo_window", "组合输入宽限时间", c.combo_window,
+               {tr("Lenient"), tr("Strict")}, [](int v) { s.draft.combo_window = v; }, ini("ComboInputWindow"));
+    add_bool(r, "tf.floating", "浮动左摇杆", &c.touch_floating, ini("FloatingStick"));
+    r.back().help = tr("On: the left stick appears where your finger lands. Off: it stays at the saved position.");
+    add_bool(r, "tf.simultaneous", "组合键同时输入", &c.touch_combo_simultaneous, ini("ComboSimultaneous"));
+    add_bool(r, "tf.auto_run", "拉满摇杆自动跑步", &c.touch_auto_r, ini("AutoR"));
+    action(r,"tf.ranged669","远程瞄准相关",[](){push(View::RangedAim669,"tf.three565");});
+    swipeChoice561(r,"tf.edge_btn","右侧滑按键",c.edge_swipe?c.edge_button:SW_OFF556,-1,
+        [](int v){s.draft.edge_button=v;s.draft.edge_swipe=v!=SW_OFF556;},ini("RightEdgeButton"));
+    r.back().help="从右侧边缘向左划动。持续按再次触发时松开。连发在保持触发时按20毫秒间隔重复按下所选按键，松手立即停止；游戏识别次数受输入采样及动作窗口限制。";
+    swipeChoice561(r,"tf.left_edge_btn","左侧滑按键",c.left_edge_swipe?c.left_edge_button:SW_OFF556,-1,
+        [](int v){s.draft.left_edge_button=v;s.draft.left_edge_swipe=v!=SW_OFF556;},ini("LeftEdgeButton"));
+    r.back().help="从左侧边缘向右划动。持续按再次触发时松开。连发在保持触发时按20毫秒间隔重复按下所选按键，松手立即停止；游戏识别次数受输入采样及动作窗口限制。";
     add_choice(r, "tf.lock", "锁定目标", c.lock_on,
                {"关闭", "死锁", "原生自动锁定"}, [](int value){s.draft.lock_on=value;}, ini("LockOn"));
     r.back().help = "点击怪物图标锁定，点击同一只取消，点击另一只切换。死锁：长按 R 瞄准时保留相对怪物的偏移，退出瞄准后回正。原生自动锁定：镜头自由，目标移动结束后自动触发一次 L 回正。关闭：停用自动锁定。";
-    add_bool(r, "tf.persistent_lock", "持续锁定", &c.persistent_lock_on, ini("PersistentLockOn"));
-    r.back().enabled = c.lock_on == 1;
-    add_bool(r,"tf.point611","指哪打哪",&c.point611,ini("PointAim"));
-    r.back().help="远程武器拔出并长按 R 进入瞄准后，轻点画面空白处将准心转向该位置。不会自动射击。死锁时转动范围受目标位置限制。";
-    add_bool(r,"tf.gyro611","陀螺仪",&c.gyro611,ini("GyroAim"));
-    r.back().help="长按 R 瞄准时，轻转手机微调视角。松开 R 后停止读取陀螺仪。需要设备配备陀螺仪。";
-    if(c.gyro611){
-        add_bool(r,"tf.reverse613","陀螺仪X轴相反",&c.gyro_reverse613,ini("GyroReverse"));
-        r.back().help="仅反转陀螺仪的水平方向。关闭时使用默认方向。此设置随当前武器触控布局保存。";
-        add_bool(r,"tf.gyro_y614","陀螺仪Y轴相反",&c.gyro_y614,ini("GyroReverseY"));
-        r.back().help="仅反转陀螺仪的垂直方向，和 X 轴反向可独立设置。";
-        number(r,"tf.gain611","陀螺仪灵敏度",&c.gyro_gain611,.1f,5.f,.1f,ini("GyroGain"));
-        r.back().help="用减号和加号调整手机转动对准心的影响。默认 1.0，每次调整 0.1，范围 0.1 到 5.0。";
-    }
+    add_choice(r, "tf.camera_tap_l", "点击屏幕触发L切视角", c.camera_tap_l,
+               {"关闭", "单击", "双击"}, [](int value){s.draft.camera_tap_l=value;}, ini("CameraTapL"));
     swipeChoice561(r,"tf.volup614","音量+键",c.volume614[0],-1,
         [](int v){s.draft.volume614[0]=v;},ini("VolumeUpAction"));
-    r.back().help="默认关闭，保留手机调节音量。设为动作后在游戏中代替对应按键，长按保持按键，重复系统按键事件不会重复切换。选项与左侧侧滑相同。按住A连发在保持触发时按20毫秒间隔重复按下A，松手立即停止；游戏识别次数受输入采样及动作窗口限制。";
+    r.back().help="默认关闭，保留手机调节音量。设为动作后在游戏中代替对应按键，长按保持按键，重复系统按键事件不会重复切换。选项与左侧侧滑相同。连发在保持触发时按20毫秒间隔重复按下所选按键，松手立即停止；游戏识别次数受输入采样及动作窗口限制。";
     swipeChoice561(r,"tf.voldown614","音量-键",c.volume614[1],-1,
         [](int v){s.draft.volume614[1]=v;},ini("VolumeDownAction"));
-    r.back().help="与音量+键独立设置。关闭时仍可正常调节手机音量。按住A连发在保持触发时按20毫秒间隔重复按下A，松手立即停止；游戏识别次数受输入采样及动作窗口限制。";
-    number(r, "tf.scope_y", "远程武器腰射瞄准灵敏度Y轴", &c.scope_speed_y, .1f, 5.f, .1f, ini("RangedAimSpeedY"));
-    number(r, "tf.scope_x", "远程武器腰射瞄准灵敏度X轴", &c.scope_speed_x, .1f, 5.f, .1f, ini("RangedAimSpeedX"));
+    r.back().help="与音量+键独立设置。关闭时仍可正常调节手机音量。连发在保持触发时按20毫秒间隔重复按下所选按键，松手立即停止；游戏识别次数受输入采样及动作窗口限制。";
     number(r, "tf.camera_speed", "触控视角速度", &c.touch_camera,
            lo("CameraSpeed"), hi("CameraSpeed"), .05f, ini("CameraSpeed"));
     rangeEntry598(r);
     action(r, "tf.icons", "触控按键图标", []() { push(View::TouchIcons, "range598"); });
     r.back().help = tr("为各个触控按键和组合键选择默认图标、内置图标或自定义图片；修改暂存到当前武器布局，由自定义触控按键页面统一保存或取消。");
-    action(r, "tf.back", tr("Back to touch layout"), [open]() { finish_editor_touch_functions(open); });
+    }
+    auto append = [&](const char *id) {
+        auto row = std::find_if(controls.begin(), controls.end(), [&](const Row &item) { return item.id == id; });
+        if (row != controls.end()) r.push_back(std::move(*row));
+    };
+    header(r, "tf.view_section", "视角相关");
+    for (const char *id : {"tf.lock", "tf.camera_tap_l", "tf.ranged669", "tf.camera_speed",
+                           "tf.normal_gyro", "tf.normal_gyro_x", "tf.normal_gyro_y", "tf.normal_gyro_gain"})
+        append(id);
+    header(r, "tf.key_section", "按键相关");
+    for (const char *id : {"tf.button_camera", "tf.gestures", "tf.left_edge_btn", "tf.edge_btn",
+                           "tf.volup614", "tf.voldown614", "tf.floating", "tf.auto_run",
+                           "tf.combo_window", "tf.simultaneous", "tf.icons", "range598"})
+        append(id);
+    action(r, "tf.back", "返回自定义触控按键", [open]() { finish_editor_touch_functions(open); });
 }
 void touch_template_rows(std::vector<Row> &r) {
     for (int i = 0; i < TOUCH_TEMPLATE_COUNT; i++) {
@@ -4308,10 +4488,14 @@ std::vector<Row> rows_for_view(bool *open) {
     if (s.view == View::TouchButtons) { touch_button_rows(r, open); return r; }
     if(s.view==View::Pick592){selectRows592(r);return r;}
     if(s.view==View::Group592){detailRows592(r);return r;}
-    if (s.view == View::Gesture556) { gestureRows556(r); return r; }
+    if (s.view == View::GesturePicker667) { gesturePickerRows667(r); return r; }
+    if (s.view == View::Gesture556) {
+        gestureRows556(r);
+        return r;
+    }
+    if (s.view == View::RangedAim669) { rangedAimRows669(r); return r; }
     if (s.view == View::TouchFunctions) { touch_functions_rows(r, open); return r; }
     if (s.view == View::DualScreen) { dual_screen_rows(r); return r; }
-    if (s.view == View::MinimalOps) { minimal_ops_rows(r); return r; }
     if (s.view == View::TouchTemplates) { touch_template_rows(r); return r; }
     if (s.view == View::TemplateDetail) { touch_template_detail_rows(r); return r; }
     if (s.view == View::TouchIcons) { touch_icon_rows(r); return r; }
@@ -4319,6 +4503,30 @@ std::vector<Row> rows_for_view(bool *open) {
     if (s.view == View::ComboEdit) { combo_rows(r); return r; }
     if (s.view == View::PadList) { pad_list_rows(r); return r; }
     if (s.view == View::PadMap) { pad_map_rows(r); return r; }
+    if (s.view == View::KeyboardMouse747) {
+        Config &c = s.draft;
+        add_bool(r, "kbm.prompts", "Keyboard button prompts", &c.kbm_prompts, ini("KeyboardPrompts"));
+        add_bool(r, "kbm.mouse747", "鼠标输入", &c.mouse_input, ini("MouseInput"));
+        add_bool(r, "kbm.invert747", "鼠标 Y 轴反向", &c.mouse_invert_y, ini("MouseInvertY"));
+        number(r, "kbm.sens747", "鼠标灵敏度", &c.mouse_sensitivity, .1f, 10.f, .05f, ini("MouseSensitivity"));
+        number(r, "kbm.sensy747", "鼠标垂直灵敏度", &c.mouse_sensitivity_y, .1f, 10.f, .05f, ini("MouseSensitivityY"));
+        number(r, "kbm.smooth747", "鼠标平滑", &c.mouse_smoothing, 0.f, .95f, .05f, ini("MouseSmoothing"));
+        add_choice(r, "kbm.capture747", "鼠标捕获", c.mouse_capture, {tr("Click"), tr("Hunt")},
+                   [](int v) { s.draft.mouse_capture = v; }, ini("MouseCapture"));
+        number(r, "kbm.speed747", "键盘镜头转速（度/秒）", &c.camera_key_speed, 10, 720, 5);
+        r.back().help = "可在游戏动作绑定中设置镜头方向键，也可按住 Alt 使用方向键。";
+        action(r, "kbm.binds747", "键鼠按键映射", [] { push(View::Keybinds, "bind.0"); });
+        action(r, "kbm.actions747", "游戏动作绑定", [] { push(View::Actions, "act.enable"); });
+        return r;
+    }
+    if (s.view == View::RuntimeMods748) {
+        append_runtime_mod_rows(r, RM_UI_PAGE_LIST);
+        append_runtime_mod_rows(r, RM_UI_PAGE_MANAGE);
+        append_runtime_mod_rows(r, s.page);
+        for (int i = 0; i < runtime_mods_loaded_count(); ++i)
+            append_runtime_mod_rows(r, RM_UI_PAGE_SETTINGS + i);
+        return r;
+    }
     if (s.view == View::PadBind) { pad_bind_rows(r); return r; }
     if (s.view == View::Browse) { browse_rows(r); return r; }
     if (s.view == View::Yuzu) { yuzu_rows(r); return r; }
@@ -4641,6 +4849,22 @@ void navigate(std::vector<Row> &rows, bool list = false) {
         it->adjust(dx);
         return;
     }
+    if (s.view == View::GesturePicker667 && it->wide && (dx || dy) && !pressed(ImGuiKey_Tab, true)) {
+        if (dy) {
+            for (int i=index+dy;i>=0 && i<(int)rows.size();i+=dy) {
+                if (rows[i].wide!=it->wide) break;
+                if (rows[i].enabled) { focus(rows[i].id); return; }
+            }
+            focus(dy<0?"gesture.pick.help":"gesture.pick.apply");
+            return;
+        }
+        const int column=it->wide+dx;
+        auto target=std::find_if(rows.begin(),rows.end(),[column](const Row &r){
+            return r.wide==column && r.enabled && r.current;
+        });
+        if (target!=rows.end()) focus(target->id);
+        return;
+    }
     int delta = dy;
     if (s.view == View::Keyboard && (dx || dy) && !pressed(ImGuiKey_Tab, true)) {
         auto from =
@@ -4831,6 +5055,9 @@ void touch_row(ImDrawList *dl, const Row &r, const ImRect &rect, bool lit, bool 
 // list: a dropdown's choices; else the view's rows (while a dropdown is open they keep its row marked, the focus being
 // in the dropdown). The phone (touch_ui): taller rows, drawn by touch_row, with - and + on a number's; the keyboard's
 // Delete ... Cancel six to a line, a dialog's choices as plates
+#include "gesture_board659.inc"
+void finger_scroll(ImGuiWindow *w);
+#include "gesture_picker_draw667.inc"
 void draw_rows(std::vector<Row> &rows, bool list = false) {
     auto *w = ImGui::GetCurrentWindow();
     bool touch = touch_ui();
@@ -4848,6 +5075,14 @@ void draw_rows(std::vector<Row> &rows, bool list = false) {
         s.hovered.clear();
         s.pointing = false;
         s.dropdown.anchored = false;
+    }
+    if (!list && s.view == View::Gesture556) {
+        gesture_board659(rows,width,passive);
+        return;
+    }
+    if (!list && s.view == View::GesturePicker667) {
+        drawGesturePicker667(rows,width);
+        return;
     }
     std::function<void()> activate;
     std::function<void()> row_toggle;  // (the switch slot itself tapped: direct-join row)
@@ -4875,8 +5110,22 @@ void draw_rows(std::vector<Row> &rows, bool list = false) {
     float pad_unit = pad_track_w + pad_label_gap + pad_label_w + pad_slot_gap;
     float pad_area_w = pad_track_w * PAD_SLOTS + pad_label_gap * PAD_SLOTS + pad_label_w * PAD_SLOTS
                      + pad_slot_gap * (PAD_SLOTS - 1);
+    const bool twoColumns = touch && !list &&
+        (s.view == View::Main || s.view == View::TouchFunctions || s.view == View::TouchButtons ||
+         s.view == View::Yuzu || s.view == View::NetworkRecomp);
+    bool inTable = false;
+    int section = 0;
+    int tableColumn = 0;
     for (int i = 0; i < (int)rows.size(); i++) {
         Row &r = rows[i];
+        if (s.view == View::TouchFunctions && r.id == "tf.back" && inTable) {
+            ImGui::EndTable();
+            inTable = false;
+        }
+        if (r.header && inTable) {
+            ImGui::EndTable();
+            inTable = false;
+        }
         if (r.header) {  // (a section's title: accent-coloured, a little apart from the rows above it)
             ImVec2 p = ImGui::GetCursorScreenPos();
             float h = font * (i ? 2.2f : 1.6f);
@@ -4889,18 +5138,37 @@ void draw_rows(std::vector<Row> &rows, bool list = false) {
                                      std::max(1.f, s.m.line * .5f));
             continue;
         }
+        const bool grouped = twoColumns && r.wide == 0 && r.id != "tf.back";
+        if (!grouped && inTable) {
+            ImGui::EndTable();
+            inTable = false;
+        }
+        if (grouped && !inTable) {
+            const std::string tableId = "settings-columns-" + std::to_string(section++);
+            ImGui::PushStyleVar(ImGuiStyleVar_CellPadding,{gap*.45f,0});
+            inTable = ImGui::BeginTable(tableId.c_str(),2,ImGuiTableFlags_SizingStretchSame |
+                ImGuiTableFlags_NoSavedSettings | ImGuiTableFlags_NoPadOuterX,{width,0});
+            ImGui::PopStyleVar();
+            tableColumn = 0;
+        }
+        if (inTable) {
+            if (tableColumn == 0) ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(tableColumn);
+            tableColumn = 1-tableColumn;
+        }
         bool key = keyboard_view && r.keycap;
         bool paired = r.wide > 0;
         bool grid = key || (paired && touch) || (touch && keyboard_view);
         int per_line = paired ? r.wide : key ? 10 : 6;
         int column = paired ? pair_idx++ : key ? key_idx++ : op_idx++;
-        float rw = !grid ? width : !touch ? cell : (width - (per_line - 1) * gap) / per_line;
+        float rw = inTable ? ImGui::GetContentRegionAvail().x : !grid ? width : !touch ? cell : (width - (per_line - 1) * gap) / per_line;
         if (grid && column % per_line)
             ImGui::SameLine();
         ImVec2 p = ImGui::GetCursorScreenPos();
         const bool hasHelp=touch && !keyboard_view && !r.keycap;
         float question=hasHelp?std::min(s.m.row*.84f,rw*.16f):0.f;
         const float left598=p.x;
+        const float helpWidth=rw;
         p.x+=question;rw-=question;
         bool stepper = touch && r.number && r.adjust && !grid;
         bool second_stepper = touch && r.second_adjust && !grid;
@@ -4912,6 +5180,7 @@ void draw_rows(std::vector<Row> &rows, bool list = false) {
                              (second_stepper ? bs * 2 + font * 5.8f : 0);
         float room = toggle && stepper ? toggle_room + stepper_room
                    : toggle ? toggle_room : stepper ? stepper_room : r.value.empty() ? 0 : rw * .42f;
+        if (touch && r.strength) room = rw * .49f;
         float wrap = touch ? std::max(font, rw - font * (grid || plated ? 1.2f : 1.9f) - room - (r.swatch598?1.35f*font:0.f))
                            : std::max(font, rw * (r.action ? 1.f : .58f) - font);
         ImVec2 label = ImGui::CalcTextSize(r.title.c_str(), nullptr, false, wrap);
@@ -4986,7 +5255,36 @@ void draw_rows(std::vector<Row> &rows, bool list = false) {
                 ImGui::PopItemFlag();
                 if (thit && !s.swallow) { focus(r.id); s.swallow = true; row_toggle = r.toggle_action; }
             }
-            if (stepper || second_stepper) {  // paired - / + controls
+            if (r.strength) {
+                const float left = rect.Max.x - room;
+                const float right = std::max(left + 1.f, rect.Max.x - 3.65f * font);
+                const float cy = rect.GetCenter().y;
+                const auto &io = ImGui::GetIO();
+                if (held && !passive && ImGui::IsMouseClicked(0) && io.MousePos.x >= left - font * .4f) {
+                    s.vibrationDrag = ImGui::GetActiveID();
+                    s.drag = {};
+                    focus(r.id);
+                }
+                if (held && s.vibrationDrag && s.vibrationDrag == ImGui::GetActiveID()) {
+                    float ratio = std::clamp((io.MousePos.x - left) / (right - left), 0.f, 1.f);
+                    *r.strength = (int)std::round(200.f * ratio);
+                }
+                const float x = left + (right - left) * *r.strength / 200.f;
+                const auto &look = touch_look();
+                float thickness = std::max(3.f, font * .24f);
+                w->DrawList->AddLine({left,cy}, {right,cy}, IM_COL32(107,99,86,210), thickness);
+                w->DrawList->AddLine({left,cy}, {x,cy}, IM_COL32(232,173,60,255), thickness);
+                w->DrawList->AddCircleFilled({x,cy}, font * .39f, IM_COL32(255,219,132,255));
+                w->DrawList->AddCircle({x,cy}, font * .39f, IM_COL32(78,51,20,255));
+                char percent[12];
+                snprintf(percent, sizeof percent, "%d%%", *r.strength);
+                auto size = ImGui::CalcTextSize(percent);
+                w->DrawList->AddText({rect.Max.x - font * .45f - size.x,cy - size.y * .5f},look.ink,percent);
+                if (s.revealVibration && r.id == "vibration.weapon") {
+                    if (rect.Max.y > w->ClipRect.Max.y) ImGui::SetScrollHereY(1.f);
+                    s.revealVibration = false;
+                }
+            } else if (stepper || second_stepper) {  // paired - / + controls
                 ImVec2 next = ImGui::GetCursorScreenPos();
                 float right = rect.Max.x - font * .6f - (toggle && r.toggle_action ? font * 3.2f : 0), cy = rect.GetCenter().y;
                 float right_edge = right;
@@ -5075,11 +5373,11 @@ void draw_rows(std::vector<Row> &rows, bool list = false) {
                 if(expanded==r.id){
                     const std::string body=explain598(r,list);
                     float size=font*.91f, inset=font*.55f;
-                    float wrapWidth=std::max(font,width-2*inset);
+                    float wrapWidth=std::max(font,helpWidth-2*inset);
                     float height=ImGui::GetFont()->CalcTextSizeA(size,FLT_MAX,wrapWidth,body.c_str()).y+2*inset;
                     ImVec2 at=ImGui::GetCursorScreenPos();
-                    ImRect box(at,{at.x+width,at.y+height});
-                    ImGui::Dummy({width,height});
+                    ImRect box(at,{at.x+helpWidth,at.y+height});
+                    ImGui::Dummy({helpWidth,height});
                     w->DrawList->AddRectFilled(box.Min,box.Max,IM_COL32(255,225,121,255),font*.18f);
                     w->DrawList->AddRect(box.Min,box.Max,IM_COL32(123,82,21,255),font*.18f,0,std::max(1.f,s.m.line*.5f));
                     w->DrawList->AddText(ImGui::GetFont(),size,{at.x+inset,at.y+inset},
@@ -5177,6 +5475,7 @@ void draw_rows(std::vector<Row> &rows, bool list = false) {
             activate = r.activate;
         }
     }
+    if (inTable) ImGui::EndTable();
     if(!requested.empty()){
         expanded=requested==expanded?std::string():requested;
         reveal=!expanded.empty();
@@ -5488,10 +5787,11 @@ std::string view_title() {
                     : s.view == View::Conflicts  ? "Mod conflicts"
                     : s.view == View::Keybinds   ? "Keybinds"
                     : s.view == View::TouchButtons ? "Buttons on the screen"
+                    : s.view == View::RangedAim669 ? "远程瞄准相关"
+                    : s.view == View::GesturePicker667 ? s.gestureTitle.c_str()
                     : s.view == View::Gesture556 ? "超范围划动组合键按键设置"
                     : s.view == View::TouchFunctions ? "Button behavior on/off"
                     : s.view == View::DualScreen ? "双屏设置"
-                    : s.view == View::MinimalOps ? "Minimal controls"
                     : s.view == View::TouchTemplates ? "Custom touch templates"
                     : s.view == View::TemplateDetail ? "Template details"
                     : s.view == View::TouchIcons || s.view == View::TouchIconEdit ? "Touch button icons"
@@ -5499,6 +5799,8 @@ std::string view_title() {
                     : s.view == View::NetworkRecomp ? "Recomp联机"
                     : s.view == View::NetworkNative ? "native联机"
                     : s.view == View::ComboEdit  ? "Combined button"
+                    : s.view == View::KeyboardMouse747 ? "键鼠"
+                    : s.view == View::RuntimeMods748 ? "运行时模组"
                     : s.view == View::PadList    ? "Map a controller"
                     : s.view == View::PadMap     ? "Map a controller"
                     : s.view == View::PadBind     ? "Map a controller"
@@ -5560,6 +5862,10 @@ const ImGuiWindowFlags fixed_window = ImGuiWindowFlags_NoTitleBar | ImGuiWindowF
 void finger_scroll(ImGuiWindow *w) {
     ImGuiContext &g = *ImGui::GetCurrentContext();
     ImGuiIO &io = g.IO;
+    if (s.vibrationDrag) {
+        if (ImGui::IsMouseDown(0) && ImGui::GetActiveID() == s.vibrationDrag) return;
+        s.vibrationDrag = 0;
+    }
     Drag &d = s.drag;
     float dt = std::max(io.DeltaTime, 1e-4f);
     if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && g.HoveredWindow == w) {
@@ -5612,64 +5918,7 @@ void scroll_mark(ImGuiWindow *w) {
 // The picked row's help on the phone: its name and what the settings file says of it; the tab's notes, the last save's
 // outcome and what the restart mark means at the bottom. side: a column at the right of the rows, else a box under
 // them (the help at its left, the outcome and the mark at its right; the notes go under the rows)
-void touch_help(ImDrawList *dl, const ImRect &r, const std::vector<Row> &rows, bool side) {
-    const Theme &t = theme();
-    const Look k = touch_look();
-    ImFont *font = ImGui::GetFont();
-    float f = s.m.f, pad = f * .55f, small = std::floor(f * .8f), line = s.m.line;
-    if (t.game) {
-        hunter_frame(dl, r, std::max(1.f,line*.55f), IM_COL32(85,73,57,154), side);
-    }
-    else {
-        dl->AddRectFilled(r.Min, r.Max, fade(k.plate, .6f));
-        dl->AddRect(r.Min, r.Max, k.edge, 0, 0, std::max(1.f, line * .5f));
-    }
-    std::vector<std::pair<std::string, ImU32>> foot;
-    if (side)
-        for (const auto &note : page_notes())
-            foot.push_back({note.first, note.second ? t.warn : k.dim});
-    if (!s.error.empty())
-        foot.push_back({s.error, t.warn});
-    else if (s.saved_notice)
-        foot.push_back({saved_text(), k.glow});
-    foot.push_back({tr("* Restart required"), k.dim});
-    float x = r.Min.x + pad, wrap = r.GetWidth() - pad * 2, bottom = r.Max.y - pad * .7f;
-    if (side) {
-        for (auto it = foot.rbegin(); it != foot.rend(); ++it) {
-            bottom -= font->CalcTextSizeA(small, FLT_MAX, wrap, it->first.c_str()).y;
-            dl->AddText(font, small, ImVec2(x, bottom), it->second, it->first.c_str(), nullptr, wrap);
-            bottom -= pad * .45f;
-        }
-        dl->AddLine(ImVec2(x, bottom), ImVec2(r.Max.x - pad, bottom), fade(k.rule, .4f), std::max(1.f, line * .4f));
-    } else {
-        float most = wrap * .42f, widest = 0, y = bottom;
-        for (auto it = foot.rbegin(); it != foot.rend(); ++it) {
-            ImVec2 size = font->CalcTextSizeA(small, FLT_MAX, most, it->first.c_str());
-            y -= size.y;
-            dl->AddText(font, small, ImVec2(r.Max.x - pad - size.x, y), it->second, it->first.c_str(), nullptr, most);
-            widest = std::max(widest, size.x);
-        }
-        wrap = std::max(f * 4, wrap - widest - pad);
-    }
-    const std::string &id = s.dropdown.open ? s.dropdown.row : s.focus;
-    const Row *row = nullptr;
-    for (const Row &candidate : rows)
-        if (candidate.id == id && !candidate.header)
-            row = &candidate;
-    if (!row)
-        return;
-    dl->PushClipRect(r.Min, ImVec2(r.Max.x, std::max(r.Min.y, bottom - pad * .3f)), true);
-    float y = r.Min.y + pad * .7f;
-    if (side) {
-        shadow_text(dl, f, ImVec2(x, y), k.glow, row->title.c_str(), wrap);
-        y += font->CalcTextSizeA(f, FLT_MAX, wrap, row->title.c_str()).y + pad * .5f;
-        dl->AddLine(ImVec2(x, y), ImVec2(x + wrap, y), fade(k.rule, .5f), std::max(1.f, line * .4f));
-        y += pad * .6f;
-    }
-    std::string help = help_text(*row);
-    dl->AddText(font, small, ImVec2(x, y), k.ink, help.c_str(), nullptr, wrap);
-    dl->PopClipRect();
-}
+
 // The phone's picker: a row's choices in a plate of their own in the middle of the screen, over the menu dimmed; a
 // tap picks one, a tap away from it, its X or Back closes it. scale: the menu's (touch_panel)
 void touch_picker(std::vector<Row> &options, float scale) {
@@ -5749,6 +5998,7 @@ void touch_panel(bool *open, const Config &before) {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::Begin("Settings##main", nullptr, fixed_window);
+    pickerOutsideBack();
     ImGui::SetWindowFontScale(scale);
     auto *window = ImGui::GetCurrentWindow();
     auto *dl = window->DrawList;
@@ -5804,7 +6054,7 @@ void touch_panel(bool *open, const Config &before) {
         title_x = r.Max.x + pad * 1.2f;
     }
     const bool editor_touch_child = touch_buttons_from_editor &&
-        (s.view == View::TouchButtons || s.view == View::TouchFunctions || s.view == View::Gesture556 ||
+        (s.view == View::TouchButtons || s.view == View::TouchFunctions || s.view == View::RangedAim669 || s.view == View::Gesture556 || s.view == View::GesturePicker667 ||
          s.view == View::TouchIcons || s.view == View::TouchIconEdit || s.view == View::ComboEdit);
     if (!dialog) {
         ImRect r(right - side, by, right, by + side);
@@ -5855,8 +6105,7 @@ void touch_panel(bool *open, const Config &before) {
         dl->AddText(font, f, ImVec2(x, y), look.warn, s.error.c_str(), nullptr, w);
         return font->CalcTextSizeA(f, FLT_MAX, w, s.error.c_str()).y + pad * .6f;
     };
-    ImRect list_rect, help_rect;
-    bool side_help = false;
+    ImRect list_rect;
     if (s.view == View::Main) {
         float tw = 0;
         for (const char *name : page_names)
@@ -5906,20 +6155,7 @@ void touch_panel(bool *open, const Config &before) {
             shadow_text(dl, text, ImVec2(r.Min.x + f * .95f, cy - ts.y * .5f), active ? bright : k.dim, name);
         }
         float lx = left + tw + pad * 1.4f;
-        float help_w = look.game ? (end-left)*.225f : f*14;
-        side_help = end - lx - help_w - pad >= f * (look.game ? 20 : 25);
-        if (side_help) {
-            list_rect = ImRect(lx, top, end - help_w - pad, bottom);
-            help_rect = ImRect(end - help_w, top, end, bottom);
-        } else {
-            float small = std::floor(f * .8f), hw = end - lx - pad * 2, tall = small * 3.4f;
-            for (const Row &r : rows)  // (as tall as the page's longest help: nothing shows it otherwise on a phone)
-                if (!r.header)
-                    tall = std::max(tall, ImGui::GetFont()->CalcTextSizeA(small, FLT_MAX, std::max(f * 4, hw * .7f), help_text(r).c_str()).y);
-            float box = std::min(tall + f * .55f * 1.7f, (bottom - top) * .45f);  // (touch_help's own padding)
-            list_rect = ImRect(lx, top, end, bottom - box - pad);
-            help_rect = ImRect(lx, bottom - box, end, bottom);
-        }
+        list_rect = ImRect(lx, top, end, bottom);
     } else if (s.view == View::Keyboard) {  // (the text typed so far, the keys under it)
         ImRect field(left, top, end, top + f * 2.3f);
         dl->AddRectFilled(field.Min, field.Max, IM_COL32(14, 10, 8, 235));
@@ -5970,7 +6206,7 @@ void touch_panel(bool *open, const Config &before) {
     else
 #endif
     draw_rows(rows);
-    if ((s.view == View::TouchFunctions || s.view==View::Gesture556) && touch_buttons_from_editor &&
+    if ((s.view == View::TouchFunctions || s.view == View::RangedAim669 || s.view==View::Gesture556) && touch_buttons_from_editor &&
         (memcmp(before.gesture556,s.draft.gesture556,sizeof before.gesture556) || before.combo_window != s.draft.combo_window || before.touch_floating != s.draft.touch_floating ||
          before.touch_combo_simultaneous != s.draft.touch_combo_simultaneous ||
          before.edge_swipe != s.draft.edge_swipe || before.edge_button != s.draft.edge_button ||
@@ -5983,7 +6219,7 @@ void touch_panel(bool *open, const Config &before) {
         if (!touch_editor_config_stage(&s.draft))
             s.error = tr("Could not stage button behavior settings.");
     }
-    if (s.view == View::Main && !side_help)
+    if (s.view == View::Main)
         for (const auto &note : page_notes()) {
             ImGui::PushStyleColor(ImGuiCol_Text, vec(note.second ? look.warn : k.dim));
             ImGui::TextWrapped("%s", note.first);
@@ -5996,8 +6232,6 @@ void touch_panel(bool *open, const Config &before) {
         list->DrawList->AddRectFilled(list->Pos, ImVec2(list->Pos.x + list->Size.x, list->Pos.y + list->Size.y),
                                       IM_COL32(0, 0, 0, 150));
     ImGui::EndChild();
-    if (s.view == View::Main)
-        touch_help(dl, help_rect, rows, side_help);
     if (later)
         later();
     commands(before);
@@ -6182,7 +6416,7 @@ void settings_panel(bool *open) {
         touch_buttons_from_editor = true;
         touch_buttons_combo_profile = touch_editor_config_profile();
         touch_editor_config_get(&s.draft);
-        push(View::TouchFunctions, "tf.combo_window");
+        push(View::TouchFunctions, "tf.button_camera");
     }
     if (request_exit.exchange(false) && s.view != View::Exit)
         push(View::Exit, "dialog.cancel");
@@ -6269,6 +6503,7 @@ void settings_panel(bool *open) {
                  (sized ? 0 : ImGuiWindowFlags_AlwaysAutoResize) | ImGuiWindowFlags_NoCollapse |
                      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoResize);
+    pickerOutsideBack();
     ImGui::SetWindowFontScale(scale);
     if (s.restore_scroll) {
         ImGui::SetScrollY(s.scroll);

@@ -97,6 +97,10 @@ static void yuzu_defaults(Config *c) {
     /* [Anti-aliasing] */                                                                           \
     .msaa = 1,                                                                                      \
     .fxaa = CONFIG_DEFAULT_FXAA,                                                                    \
+    .camera_key_speed = 165, \
+    .stick_camera_smoothing = 1, \
+    .forge_scale = 100, \
+    .forge_key = "Insert", \
     .fxaa_mode = FXAA_ORIGINAL,                                                                     \
     /* [Upscaler] */                                                                                \
     /* [Graphics] */                                                                                \
@@ -156,8 +160,15 @@ static void yuzu_defaults(Config *c) {
     .menu_chord = 1,                                                                                \
     .title_back_exit = 1,                                                                           \
     .lock_on = 2,                                                                                   \
-    .persistent_lock_on = 0,                                                                        \
-    .phone_rumble = 1,                                                                              \
+    .camera_tap_l = 1, .normal_gyro_gain = 1.f,                                                                        \
+    .phone_rumble = 1, .monster_roar_vibration = 0,                                                                              \
+    .vibration_strength = 100,                                                                     \
+    .touch_vibration_strength = 100,                                                                     \
+    .monster_vibration_strength = 100,                                                                     \
+    .weapon_vibration_strength = 100,                                                                     \
+    .monster_attack_vibration = 1,                                                                 \
+    .weapon_extra_vibration = 1,                                                                   \
+    .vibration_to_gamepad = 0,                                                                     \
     /* [Touch] */                                                                                   \
     .touch_controls = TOUCH_AUTO,                                                                   \
     .touch_hud = HUD_BAR_WHEEL,                                                                           \
@@ -449,6 +460,13 @@ static const char DEFAULT_INI[] =
     "; The game's rumble also on the phone's own vibrator (with or without a controller)\n"
     "; Default: On\n"
     "PhoneRumble = On\n"
+    "VibrationStrength = 100\n"
+    "TouchVibrationStrength = 100\n"
+    "MonsterVibrationStrength = 100\n"
+    "WeaponVibrationStrength = 100\n"
+    "MonsterAttackVibration = On\n"
+    "WeaponExtraVibration = On\n"
+    "VibrationToGamepad = Off\n"
     "\n"
     "; LockOn: Off, Deadlock (legacy On), Native (one L when movement ends)\n"
     "; Tap the selected monster to cancel; tap another monster to switch.\n"
@@ -458,7 +476,6 @@ static const char DEFAULT_INI[] =
     "; Keep an enabled lock until it is manually cancelled; while aiming, track the selected monster's body.\n"
     "; Tap the target icon to toggle lock. Hold for half a second while locked to switch monsters.\n"
     "; Requires LockOn. Default: Off\n"
-    "PersistentLockOn = Off\n"
     "\n"
     "[Mouse]\n"
     "; Mouse sensitivity\n"
@@ -1041,13 +1058,16 @@ static bool parse_aspect(const char *v, float *out) {
 #define KEYS(key, bind) {"Keybinds", key, SET_KEYS, F(binds[bind]), 0, 0, 0, NULL, NULL, false, ERR_KEYS}
 static const int anchor_values[] = {UI_CENTER, UI_21_9, UI_32_9, UI_EDGES}, msaa_values[] = {1, 2, 4, 8},
                  aniso_values[] = {1, 2, 4, 8, 16};
-static const int edge_values570[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,SW_TOGGLE_R566,SW_TOGGLE_ZL570,SW_GYRO615,SW_RAPID_A656};
+static const int edge_values570[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,SW_TOGGLE_R566,SW_TOGGLE_ZL570,SW_GYRO615,SW_RAPID_A656,SW_PAUSE664};
 const ConfigSetting g_settings[] = {
     {"Display", "Mode", SET_CHOICE, F(display_mode), 0, 0, 0,
      "Windowed|window,Fullscreen|exclusive|exclusivefullscreen,Borderless|borderless*", NULL, true, ERR_SIZE},
     {"Display", "Resolution", SET_SIZE, F(width), F(height), 0, 0, "Desktop|auto", NULL, true, ERR_SIZE},
     {"Display", "RenderResolution", SET_SIZE, F(render_w), F(render_h), 0, 0, "Auto", NULL, true, ERR_SIZE},
     {"Display", "RenderScale", SET_INT, F(render_scale), 0, 10, 100, NULL, NULL, true, ERR_SIZE},
+    ON_OFF("Display", "MaterialShaders", material668, true),
+    ON_OFF("Display", "ExportMaterialShaders", material_export668, true),
+    ON_OFF("Display", "CustomShader", custom664, true),
     ON_OFF("Display", "LSFG", lsfg, false),
     {"Display", "UpscaleFilter", SET_CHOICE, F(upscale_filter), 0, 0, 0, "Smooth,Sharp|Nearest", NULL, false, ERR_MISC},
     {"Display", "AspectRatio", SET_ASPECT, F(aspect_ratio), 0, 0.5f, 10.0f, NULL, NULL, true, ERR_ASPECT},
@@ -1055,6 +1075,15 @@ const ConfigSetting g_settings[] = {
     {"Display", "UIAnchor", SET_CHOICE, F(ui_anchor), 0, 0, 0, "Center|1|16:9,21:9|2,32:9|3,Edges", anchor_values, true,
      ERR_MISC},
     ON_OFF("Display", "FillScreen", fill_screen, true),
+    ON_OFF("Anti-aliasing", "FXAA", fxaa, false),
+    {"Anti-aliasing", "FXAAMode", SET_CHOICE, F(fxaa_mode), 0, 0, 0, "Original,3_11", NULL, false, ERR_MISC},
+    {"Controls", "Controller747", SET_TEXT, F(controller747), sizeof g_config.controller747, 0, 0, NULL, NULL, false, ERR_MISC},
+    {"Controls", "LeftStickDeadzone", SET_INT, F(stick_deadzone[0]), 0, 0, 40, NULL, NULL, false, ERR_MISC},
+    {"Controls", "RightStickDeadzone", SET_INT, F(stick_deadzone[1]), 0, 0, 40, NULL, NULL, false, ERR_MISC},
+    {"Controls", "CameraKeySpeed", SET_INT, F(camera_key_speed), 0, 10, 720, NULL, NULL, false, ERR_MISC},
+    ON_OFF("Controls", "StickCameraSmoothing", stick_camera_smoothing, false),
+    {"Controls", "ForgeMenuKey", SET_TEXT, F(forge_key), sizeof g_config.forge_key, 0, 0, NULL, NULL, false, ERR_MISC},
+    {"Application", "ForgeMenuScale", SET_INT, F(forge_scale), 0, 50, 300, NULL, NULL, false, ERR_MISC},
     {"Graphics", "DrawDistance", SET_FLOAT, F(draw_distance), 0, 0.0f, 10.0f, NULL, NULL, false, ERR_DRAW},
     {"Graphics", "AnisotropicFiltering|Anisotropy|AF", SET_CHOICE, F(aniso), 0, 0, 0, "Off|none|0|1|1x,2x|2,4x|4,8x|8,16x|16",
      aniso_values, false, ERR_MISC},
@@ -1100,8 +1129,20 @@ const ConfigSetting g_settings[] = {
     ON_OFF("Mouse", "MenuMouse", menu_mouse, false),
     ON_OFF("Mouse", "MouseInput", mouse_input, false),
     ON_OFF("Controls", "PhoneRumble", phone_rumble, false),
+    ON_OFF("Controls", "MonsterRoarVibration", monster_roar_vibration, false),
+    {"Controls", "VibrationStrength", SET_INT, F(vibration_strength), 0, 0, 200, NULL, NULL, false, ERR_MISC},
+    {"Controls", "TouchVibrationStrength", SET_INT, F(touch_vibration_strength), 0, 0, 200, NULL, NULL, false, ERR_MISC},
+    {"Controls", "MonsterVibrationStrength", SET_INT, F(monster_vibration_strength), 0, 0, 200, NULL, NULL, false, ERR_MISC},
+    {"Controls", "WeaponVibrationStrength", SET_INT, F(weapon_vibration_strength), 0, 0, 200, NULL, NULL, false, ERR_MISC},
+    ON_OFF("Controls", "MonsterAttackVibration", monster_attack_vibration, false),
+    ON_OFF("Controls", "WeaponExtraVibration", weapon_extra_vibration, false),
+    ON_OFF("Controls", "VibrationToGamepad", vibration_to_gamepad, false),
     {"Controls", "LockOn", SET_CHOICE, F(lock_on), 0, 0, 0, "Off|false|no|0,Deadlock|On|true|yes|1,Native|2", NULL, false, ERR_MISC},
-    ON_OFF("Controls", "PersistentLockOn", persistent_lock_on, false),
+    ON_OFF("Controls", "NormalGyro", normal_gyro, false),
+    ON_OFF("Controls", "NormalGyroReverseX", normal_gyro_x, false),
+    ON_OFF("Controls", "NormalGyroReverseY", normal_gyro_y, false),
+    {"Controls","NormalGyroGain",SET_FLOAT,F(normal_gyro_gain),0,0.1f,5.f,NULL,NULL,false,ERR_VIEW},
+    {"Controls","CameraTapL",SET_CHOICE,F(camera_tap_l),0,0,0,"Off,Single,Double",NULL,false,ERR_VIEW},
     {"Touch", "Controls", SET_CHOICE, F(touch_controls), 0, 0, 0, "Auto,On,Off", NULL, false, ERR_MISC},
     {"NativeNetwork", "NativePort", SET_INT, F(native_ldn_port), 0, 1, 65535, NULL, NULL, true, ERR_NET},
     {"NativeNetwork", "NativeServer", SET_TEXT, F(native_ldn_server), sizeof g_config.native_ldn_server, 0, 0, NULL, NULL, false, ERR_NET},
@@ -1122,25 +1163,25 @@ const ConfigSetting g_settings[] = {
     {"Touch", "RightEdgeWidth", SET_INT, F(edge_width), 0, 3, 1000, NULL, NULL, false, ERR_MISC},
     ON_OFF("Touch", "RightEdgeSwipe", edge_swipe, false),
     {"Touch", "RightEdgeButton", SET_CHOICE, F(edge_button), 0, 0, 0,
-     SW_NAMES556 ",ToggleR,ToggleZL,GyroToggle,RapidA", edge_values570, false, ERR_MISC},
+     SW_NAMES556 ",ToggleR,ToggleZL,GyroToggle,RapidA,OfflinePause", edge_values570, false, ERR_MISC},
     {"Touch", "LeftEdgeWidth", SET_INT, F(left_edge_width), 0, 3, 1000, NULL, NULL, false, ERR_MISC},
     ON_OFF("Touch", "LeftEdgeSwipe", left_edge_swipe, false),
     {"Touch", "LeftEdgeButton", SET_CHOICE, F(left_edge_button), 0, 0, 0,
-     SW_NAMES556 ",ToggleR,ToggleZL,GyroToggle,RapidA", edge_values570, false, ERR_MISC},
-    {"Touch", "SwipeDrawnXInner", SET_CHOICE, F(gesture556[0]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA", NULL, false, ERR_MISC},
-    {"Touch", "SwipeDrawnXOuter", SET_CHOICE, F(gesture556[1]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA", NULL, false, ERR_MISC},
-    {"Touch", "SwipeDrawnAInner", SET_CHOICE, F(gesture556[2]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA", NULL, false, ERR_MISC},
-    {"Touch", "SwipeDrawnAOuter", SET_CHOICE, F(gesture556[3]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA", NULL, false, ERR_MISC},
-    {"Touch", "SwipeSheathedXInner", SET_CHOICE, F(gesture556[4]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA", NULL, false, ERR_MISC},
-    {"Touch", "SwipeSheathedXOuter", SET_CHOICE, F(gesture556[5]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA", NULL, false, ERR_MISC},
-    {"Touch", "SwipeSheathedAInner", SET_CHOICE, F(gesture556[6]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA", NULL, false, ERR_MISC},
-    {"Touch", "SwipeSheathedAOuter", SET_CHOICE, F(gesture556[7]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA", NULL, false, ERR_MISC},
-    {"Touch", "SwipeArcLeft", SET_CHOICE, F(gesture556[8]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA", NULL, false, ERR_MISC},
-    {"Touch", "SwipeArcRight", SET_CHOICE, F(gesture556[9]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA", NULL, false, ERR_MISC},
-    {"Touch", "SwipeDrawnYInner", SET_CHOICE, F(gesture556[10]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA", NULL, false, ERR_MISC},
-    {"Touch", "SwipeDrawnYOuter", SET_CHOICE, F(gesture556[11]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA", NULL, false, ERR_MISC},
-    {"Touch", "SwipeSheathedYInner", SET_CHOICE, F(gesture556[12]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA", NULL, false, ERR_MISC},
-    {"Touch", "SwipeSheathedYOuter", SET_CHOICE, F(gesture556[13]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA", NULL, false, ERR_MISC},
+     SW_NAMES556 ",ToggleR,ToggleZL,GyroToggle,RapidA,OfflinePause", edge_values570, false, ERR_MISC},
+    {"Touch", "SwipeDrawnXInner", SET_CHOICE, F(gesture556[0]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA,OfflinePause", NULL, false, ERR_MISC},
+    {"Touch", "SwipeDrawnXOuter", SET_CHOICE, F(gesture556[1]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA,OfflinePause", NULL, false, ERR_MISC},
+    {"Touch", "SwipeDrawnAInner", SET_CHOICE, F(gesture556[2]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA,OfflinePause", NULL, false, ERR_MISC},
+    {"Touch", "SwipeDrawnAOuter", SET_CHOICE, F(gesture556[3]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA,OfflinePause", NULL, false, ERR_MISC},
+    {"Touch", "SwipeSheathedXInner", SET_CHOICE, F(gesture556[4]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA,OfflinePause", NULL, false, ERR_MISC},
+    {"Touch", "SwipeSheathedXOuter", SET_CHOICE, F(gesture556[5]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA,OfflinePause", NULL, false, ERR_MISC},
+    {"Touch", "SwipeSheathedAInner", SET_CHOICE, F(gesture556[6]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA,OfflinePause", NULL, false, ERR_MISC},
+    {"Touch", "SwipeSheathedAOuter", SET_CHOICE, F(gesture556[7]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA,OfflinePause", NULL, false, ERR_MISC},
+    {"Touch", "SwipeArcLeft", SET_CHOICE, F(gesture556[8]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA,OfflinePause", NULL, false, ERR_MISC},
+    {"Touch", "SwipeArcRight", SET_CHOICE, F(gesture556[9]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA,OfflinePause", NULL, false, ERR_MISC},
+    {"Touch", "SwipeDrawnYInner", SET_CHOICE, F(gesture556[10]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA,OfflinePause", NULL, false, ERR_MISC},
+    {"Touch", "SwipeDrawnYOuter", SET_CHOICE, F(gesture556[11]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA,OfflinePause", NULL, false, ERR_MISC},
+    {"Touch", "SwipeSheathedYInner", SET_CHOICE, F(gesture556[12]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA,OfflinePause", NULL, false, ERR_MISC},
+    {"Touch", "SwipeSheathedYOuter", SET_CHOICE, F(gesture556[13]), 0, 0, 0, SW_NAMES556 ",HoldX+A,DirX,DirA,DirB,ReleaseDirX,ReleaseDirA,ReleaseDirB,ToggleR,PreR,PreX,PreA,PreXA,PreRB,PreRX,ArcRX,ArcRA,ToggleZL,PreXAStick,XAStick,GyroToggle,PreHoldX,HoldX,RapidA,OfflinePause", NULL, false, ERR_MISC},
 #undef SW_NAMES556
     {"Touch", "ButtonCamera", SET_CHOICE, F(touch_button_camera), 0, 0, 0,
      "SlideCombo,HoldCombo|Off,CameraDrag|On,Disabled,AdaptiveCombo,RadiusCombo|Default", NULL, false, ERR_MISC},
@@ -1303,6 +1344,10 @@ const ConfigSetting *config_bind_setting(int bind) {
         if (g_settings[i].kind == SET_KEYS && g_settings[i].field == F(binds[bind])) return &g_settings[i];
     return NULL;
 }
+static bool gesture_field(size_t field) {
+    return field == F(edge_button) || field == F(left_edge_button) ||
+           (field >= F(gesture556[0]) && field <= F(gesture556[13]));
+}
 #undef F
 
 // [Keybinds] names: SDL's for a key, but its own for the ones whose name has a ',' (the list's separator) or a
@@ -1460,6 +1505,13 @@ bool config_parse(const ConfigSetting *s, const char *value, Config *c) {
         *field_float(s, c) = hp_clamp(f[0], s->min);  // (HubHP: from 1)
         return true;
     case SET_CHOICE:
+        if (gesture_field(s->field) && !strncmp(v,"Custom",6)) {
+            char *end;
+            long code = strtol(v+6,&end,10);
+            if (*end || code < SW_CUSTOM || code >= SW_COUNT556 || !swipe_custom((int)code)) return false;
+            *field_int(c,s->field)=(int)code;
+            return true;
+        }
         if (!spelled(s->choices, v, &index)) return false;
         *field_int(c, s->field) = choice_value(s, index);
         return true;
@@ -1502,6 +1554,10 @@ void config_format(const ConfigSetting *s, const Config *c, char *buf, size_t si
     case SET_FLOAT:
     case SET_FACTOR: snprintf(buf, size, "%g", (double)fv); break;
     case SET_CHOICE:
+        if (gesture_field(s->field) && swipe_custom(iv)) {
+            snprintf(buf,size,"Custom%d",iv);
+            return;
+        }
         for (int i = 0, n = nchoices(s); i < n; i++)
             if (choice_value(s, i) == iv) { choice_name(s->choices, i, buf, size); return; }
         choice_name(s->choices, 0, buf, size);
@@ -1536,6 +1592,7 @@ bool config_valid(const ConfigSetting *s, const Config *c) {
         return isfinite(v) && v >= s->min && v <= s->max;
     }
     case SET_CHOICE:
+        if (gesture_field(s->field) && swipe_custom(*field_int(c,s->field))) return true;
         for (int i = 0, n = nchoices(s); i < n; i++)
             if (choice_value(s, i) == *field_int(c, s->field)) return true;
         return false;

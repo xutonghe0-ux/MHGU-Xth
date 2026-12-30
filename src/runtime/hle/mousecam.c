@@ -156,11 +156,19 @@ static void sync606(uint32_t h){
     bool walking=left_stick_active(axes) || weapon_action(h)==0x20010u;
     bool writeHeading=!walking || (gun && (keys&(1ull<<BTN_A)));
     float p=free606.pitch;
+    // Use the same angular scale on both sides of horizontal for guns.
+    // The old negative branch amplified depression by 1.5x.
+    static uint64_t lastShot;
+    if(gun && p<0 && (keys&(1ull<<BTN_A)) && plat_now_ns()-lastShot>180000000ull){
+        lastShot=plat_now_ns();
+        LOG("[Xth] aim672 pitch=%.2f action=%x shell=%u loaded=%u\n",
+            (double)p,weapon_action(h),LD32(h+0x2b78u),(LD32(h+0x2b80u)>>16)&255);
+    }
     if(writeHeading)ST32(h+PL_AIM_YAW,(uint16_t)lrintf(free606.yaw*UNITS_PER_DEG));
     ST16(h+PL_AIM_LEAN,(uint16_t)lrintf(p*UNITS_PER_DEG));
     bool bow=weapon_ranged(h)==WEAPON_BOW;
     if(bow && writeHeading)ST32(h+PL_BOW_YAW,LD32(h+PL_AIM_YAW));
-    float normalized=bow?p*(100.f/60.f):p*(p<0?100.f/30.f:100.f/45.f);
+    float normalized=bow?p*(100.f/60.f):p*(100.f/45.f);
     STF(h+PL_AIM_PITCH,normalized);STF(h+PL_AIM_PITCH2,normalized);
 }
 void camera606(uint32_t cam,uint32_t h){
@@ -320,7 +328,7 @@ void reticle_lift_update(Cpu *context, uint32_t player) {
     double angle = (int16_t)LD16(player + PL_AIM_LEAN) * (360.0 / 65536.0) + change;
     if (angle < -30.0) angle = -30.0;
     if (angle > 45.0) angle = 45.0;
-    float normalized = (float)(angle * (angle < 0 ? (100.0/30.0) : (100.0/45.0)));
+    float normalized = (float)(angle * (100.0/45.0));
     STF(player + PL_AIM_PITCH, normalized);
     STF(player + PL_AIM_PITCH2, normalized);
     ST16(player + PL_AIM_LEAN, (uint16_t)(int16_t)lrint(angle * (65536.0/360.0)));
@@ -355,11 +363,38 @@ void mousecam_target_cycle(int dir) {
 }
 
 static int clamp_pitch(int p) { return p < -PITCH_MAX ? -PITCH_MAX : p > PITCH_MAX ? PITCH_MAX : p; }
+static struct { uint32_t hunter; float yaw, pitch; uint64_t time; } normal_gyro_pending;
+void normal_gyro_add(uint32_t hunter, float yaw, float pitch) {
+    pthread_mutex_lock(&g_lock);
+    uint64_t now = plat_now_ns();
+    if (normal_gyro_pending.hunter != hunter || now - normal_gyro_pending.time > 100000000ull)
+        normal_gyro_pending.yaw = normal_gyro_pending.pitch = 0;
+    normal_gyro_pending.hunter = hunter;
+    normal_gyro_pending.yaw += yaw;
+    normal_gyro_pending.pitch += pitch;
+    normal_gyro_pending.time = now;
+    pthread_mutex_unlock(&g_lock);
+}
+
 // A screen drag belongs to one quest camera update, independent of the charge finger.
 void quest_bow607(uint32_t cam,uint32_t h){
     pthread_mutex_lock(&g_lock);
     struct Bow607 b=screen607;screen607=(struct Bow607){0};
+    float gyro_yaw = normal_gyro_pending.yaw, gyro_pitch = normal_gyro_pending.pitch;
+    bool gyro_fresh = h && normal_gyro_pending.hunter == h &&
+        plat_now_ns() - normal_gyro_pending.time <= 100000000ull;
+    normal_gyro_pending.yaw = normal_gyro_pending.pitch = 0;
     pthread_mutex_unlock(&g_lock);
+    if (gyro_fresh && config_normal_gyro() && !scope611(h) && !weapon_aiming(h) && !LD8(cam+0xa98)) {
+        int yaw = hbg_turn603(gyro_yaw, false);
+        int pitch = hbg_turn603(gyro_pitch, false);
+        int to = (int16_t)LD32(cam+QC_PITCH_TO);
+        int next = clamp_pitch(to+pitch);
+        ST32(cam+QC_YAW_NOW, hbg_yaw603(LD32(cam+QC_YAW_NOW), yaw));
+        ST32(cam+QC_YAW_TO, hbg_yaw603(LD32(cam+QC_YAW_TO), yaw));
+        ST32(cam+QC_PITCH_NOW, (uint16_t)clamp_pitch((int16_t)LD32(cam+QC_PITCH_NOW)+next-to));
+        ST32(cam+QC_PITCH_TO, (uint16_t)next);
+    }
     if(!h || b.h!=h || (!b.x && !b.y) || plat_now_ns()-b.ns>150000000ull ||
        weapon_ranged(h)!=WEAPON_BOW || weapon_drawn()!=1)return;
     bool native=LD8(cam+0xa98)!=0;
@@ -777,6 +812,35 @@ static bool body_center(uint32_t en, float feet_y, float out[3]) {
     return true;
 }
 
+// Estimate depth only. Keep the player's lateral and vertical aiming offsets.
+float shoulder_depth675(uint32_t h, const float *pos, const float *forward) {
+    TargetSlot530 slots[2];
+    pthread_mutex_lock(&g_lock);
+    bool fresh = target_fresh530();
+    memcpy(slots, target_slots530, sizeof slots);
+    pthread_mutex_unlock(&g_lock);
+    float depth = 900.f, best = 1.f;
+    if (!fresh) return depth;
+    for (int i = 0; i < 2; ++i) {
+        uint32_t en = slots[i].en;
+        if (!en || !target_same530(slots[i], target_identity530(en)) ||
+            LD8(en + ZONE) != LD8(h + ZONE)) continue;
+        uint32_t info = LD32(en + 0x1428);
+        float x = LDF(info + 0x40) - pos[0];
+        float y = LDF(info + 0x44) + LOCK_HEIGHT - pos[1] - MUZZLE_Y;
+        float z = LDF(info + 0x48) - pos[2];
+        float along = x*forward[0] + y*forward[1] + z*forward[2];
+        if (!(along > 50 && along < LOCK_RANGE)) continue;
+        float width = 300.f + along * .18f;
+        float score = (x*x + y*y + z*z - along*along)/(width*width);
+        if (score < best) {
+            best = score;
+            depth = fmaxf(160.f, along);
+        }
+    }
+    return depth;
+}
+
 // one update of the lock-on: the camera's heading and its smoothed angles eased toward the monster
 // Keep sub-100-unit target motion out of the deadlock camera. Movement
 // accumulates against the last accepted point, so slow walking is retained.
@@ -942,6 +1006,9 @@ static void camlog(uint32_t cam) {
 }
 
 // Mouse and touch movement since the last update, as whole units of yaw and pitch (false: no movement).
+static unsigned keys747;
+void mousecam_keys747(unsigned keys) { __atomic_store_n(&keys747, keys, __ATOMIC_RELAXED); }
+
 static bool take_turn(uint32_t invert, int *iy, int *ip) {
     uint64_t now = plat_now_ns(), seen = g_seen_ns;
     g_seen_ns = now;
@@ -949,7 +1016,8 @@ static bool take_turn(uint32_t invert, int *iy, int *ip) {
     float dx = g_dx, dy = g_dy;
     g_dx = g_dy = 0;
     pthread_mutex_unlock(&g_lock);
-    if (!seen || now - seen >= ACTIVE_NS)  // (moved while it didn't run)
+    bool stale = !seen || now - seen >= ACTIVE_NS;
+    if (stale)
         g_rest_yaw = g_rest_pitch = g_trail_dx = g_trail_dy = 0, dx = dy = 0;
     float sm = config_live_mouse_smoothing();  // (smoothing: each update takes the share of what is waiting that 1 - sm says)
     if (sm > 0.0f) {
@@ -961,10 +1029,23 @@ static bool take_turn(uint32_t invert, int *iy, int *ip) {
     } else {
         g_trail_dx = g_trail_dy = 0;
     }
-    if (dx == 0 && dy == 0) return false;
+    // the camera keys: their speed for the time since the last update (none in the first: no time to measure)
+    float key_yaw = 0, key_pitch = 0;
+    extern unsigned input_view_camera_keys(void);
+    unsigned keys = __atomic_load_n(&keys747, __ATOMIC_RELAXED) | input_view_camera_keys();
+    if (keys && !stale) {
+        float step = (float)config_live_camera_key_speed() * UNITS_PER_DEG * (float)(now - seen) * 1e-9f;
+        key_yaw = ((keys & 1) ? step : 0.0f) - ((keys & 2) ? step : 0.0f);    // (left raises the yaw: the mouse's right lowers it)
+        step *= 0.375f;
+        key_pitch = ((keys & 4) ? step : 0.0f) - ((keys & 8) ? step : 0.0f);  // (up raises the pitch, as the mouse's up)
+    }
+    if (dx == 0 && dy == 0 && key_yaw == 0 && key_pitch == 0) return false;
+
     float s = MOUSECAM_DEG_PER_COUNT * UNITS_PER_DEG * config_live_mouse_sensitivity();
     float yaw = -dx * s, pitch = -dy * s * config_live_mouse_sensitivity_y();  // (right turns the yaw down, up raises the pitch: as the stick)
     if (config_live_mouse_invert_y()) pitch = -pitch;
+    yaw += key_yaw;
+    pitch += key_pitch;
     if (invert & 1) pitch = -pitch;
     if (invert & 2) yaw = -yaw;
     yaw += g_rest_yaw, pitch += g_rest_pitch;
@@ -989,12 +1070,23 @@ void mousecam_status(void) {
         LD32(cam + QC_PITCH_NOW) & 0xffffu, g_last_aim);
 }
 
+static void stick_unsmoothed(uint32_t cam, uint32_t yaw_to0, uint32_t pitch_to0) {
+    int dy = (int16_t)(uint16_t)(LD32(cam + QC_YAW_TO) - yaw_to0);
+    int dp = (int16_t)LD32(cam + QC_PITCH_TO) - (int16_t)pitch_to0;
+    if (dy) ST32(cam + QC_YAW_NOW, (LD32(cam + QC_YAW_NOW) + (uint32_t)dy) & 0xffffu);
+    if (dp) ST32(cam + QC_PITCH_NOW, (uint32_t)clamp_pitch((int16_t)LD32(cam + QC_PITCH_NOW) + dp) & 0xffffu);
+}
+
 static void camera_stick(Cpu *c) {
     uint32_t cam = c->r[0], invert = c->r[1];
     normalInvert607=invert;
     // The virtual right stick feeds the same native axes; the game's own camera handler must consume them. (The old
     // suppression here left the shown right stick with no camera response.)
+    bool direct = sane(cam) && !config_live_stick_camera_smoothing() && !weapon_aiming(weapon_hunter());
+    uint32_t yaw_before = direct ? LD32(cam + QC_YAW_TO) : 0;
+    uint32_t pitch_before = direct ? LD32(cam + QC_PITCH_TO) : 0;
     fnhook_call_original(c, FN_CAMERA_STICK);
+    if (direct) stick_unsmoothed(cam, yaw_before, pitch_before);
     camlog(cam);
     g_cam = cam, g_stick_runs++;
     uint64_t now = plat_now_ns(), seen = g_seen_ns;
@@ -1041,44 +1133,7 @@ static int aim_pitch(Cpu *c, uint32_t cam, uint32_t pl, int ip) {
     return (int)((aim - was) * units_per_aim);
 }
 
-// Scoped tracking uses the same body point as a locked shot and the native camera's aim limits.
-static bool lock_aim(Cpu *c, uint32_t cam, uint32_t pl, uint32_t mode) {
-    if(scope611(pl) && free606.h==pl)return false;
-    if (!config_live_persistent_lock_on() || !touch_lock_on()) return false;
-    uint64_t buttons;
-    int32_t sticks[4];
-    input_get(&buttons, sticks);
-    bool canceled = lock_canceled(pl, weapon_ranged(pl), buttons);
-    if (canceled || left_stick_active(sticks)) return false;
-    float x = LDF(pl + PL_PLACE), y = LDF(pl + PL_PLACE + 4), z = LDF(pl + PL_PLACE + 8), t[3];
-    if (!isfinite(x) || !isfinite(y) || !isfinite(z) || !lock_target(x, y, z, t, true)) return false;
-    float body[3];
-    if (body_center(g_lock_en, t[1], body)) t[0] = body[0], t[1] = body[1], t[2] = body[2];
-    else t[1] += LOCK_HEIGHT;
-    float dx = t[0] - x, dz = t[2] - z, dist = sqrtf(dx * dx + dz * dz);
-    if (dist < LOCK_NEAR0) return false;
-    Cpu params = *c;
-    float up = cam_param(&params, cam, QC_PARAM_AIM_UP), down = cam_param(&params, cam, QC_PARAM_AIM_DOWN);
-    if (!isfinite(up) || !isfinite(down) || up <= 0 || down <= 0 || up >= 90 || down >= 90) return false;
-    int up_units = (int)(up * UNITS_PER_DEG + .5f), down_units = (int)(down * UNITS_PER_DEG + .5f);
-    if (!up_units || !down_units) return false;
-    int pitch = (int)lrintf(atan2f(t[1] - (y + MUZZLE_Y), dist) * UNITS_PER_RAD);
-    if (pitch > up_units) pitch = up_units;
-    if (pitch < -down_units) pitch = -down_units;
-    if (mode == 1) {
-        if (pitch > AIM_LEAN_MAX) pitch = AIM_LEAN_MAX;
-        if (pitch < -AIM_LEAN_MAX) pitch = -AIM_LEAN_MAX;
-    }
-    float aim = (float)(pitch + down_units) * (2.0f * AIM_PITCH_MAX) / (up_units + down_units) - AIM_PITCH_MAX;
-    uint32_t yaw = (uint32_t)lrintf(atan2f(dx, dz) * UNITS_PER_RAD) & 0xffffu;
-    ST32(pl + PL_AIM_YAW, yaw);
-    STF(pl + PL_AIM_PITCH, aim), STF(pl + PL_AIM_PITCH2, aim);
-    ST16(pl + PL_AIM_LEAN, (uint16_t)(int16_t)pitch);
-    // The native aim camera reads the hunter's angles itself. Its state at +0x968..+0x978 is separate from the
-    // hunt camera's +0x9d8..+0x9ec; writing hunt angles here makes close-range movement orbit/tilt toward the body.
-    // Leave camera position, distance and both camera states to the game's own update.
-    return true;
-}
+
 
 static void aim_turn(Cpu *c) {
     uint32_t pl = c->r[0], mode = c->r[1], cam = g_cam;
@@ -1102,12 +1157,7 @@ static void aim_turn(Cpu *c) {
     __atomic_store_n(&g_aim_seen_ns, plat_now_ns(), __ATOMIC_RELEASE);
     int iy, ip;
     bool turned = !stick_ran && take_turn(LD8(LD32(G_OPTIONS) + OPT_AIM_INVERT), &iy, &ip);
-    if (lock_aim(c, cam, pl, mode)) {
-        g_last_aim = true;
-        // Absolute tracking consumes manual input too: nothing queued can jump the aim when the lock is released.
-        g_rest_yaw = g_rest_pitch = g_trail_dx = g_trail_dy = 0;
-        return;
-    }
+
     if (stick_ran || !turned) return;
     g_last_aim = true;
     uint32_t yaw0 = LD32(pl + PL_AIM_YAW) & 0xffffu, pitch0 = LD32(cam + QC_EYE_PITCH) & 0xffffu;

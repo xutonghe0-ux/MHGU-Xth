@@ -34,6 +34,8 @@ int quest428_mode(void);
 void cannon465_seen(void);
 int keeper_panel585(void);
 uint32_t keeper466_cursor(void);
+uint64_t settlement_epoch700(void);
+unsigned recruit_result_epoch(void);
 bool keeper468_quantity(void);
 int keeper472_kind(void);
 void keeper472_pick(int slot);
@@ -143,6 +145,8 @@ void menuptr_rename_enter501(void);
 
 void menuptr_rename_begin503(void);
 
+bool gender701(void);
+void gender_frame701(bool);
 bool menuptr_back507(void);
 bool menuptr_hub507(void);
 

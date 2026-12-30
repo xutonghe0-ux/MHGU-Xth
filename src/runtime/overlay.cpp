@@ -74,6 +74,45 @@ static std::mutex g_frame_lock;  // ImGui's frame: the game's thread, or the loa
 static std::mutex g_texture_lock;
 static ForgeTextures g_forge_textures;
 static int g_menu_key;
+#include "runtime_mod.h"
+#include "mod_native.h"
+static constexpr int RM_TEX_MAX = 128;
+struct RmTexSlot { ImTextureData *tex; int alive, w, h; };
+static RmTexSlot g_rm_tex[RM_TEX_MAX];
+extern "C" {
+int rm_ui_texture_create_raw(const void *rgba, int w, int h) {
+    if (!rgba || w < 1 || h < 1 || w > 2048 || h > 2048) return 0;
+    if (!ImGui::GetCurrentContext()) return 0;
+    for (int i = 0; i < RM_TEX_MAX; i++) {
+        if (g_rm_tex[i].tex) continue;
+        ImTextureData *t = IM_NEW(ImTextureData)();
+        t->Create(ImTextureFormat_RGBA32, w, h);
+        memcpy(t->Pixels, rgba, (size_t)w * h * 4);
+        ImGui::RegisterUserTexture(t);
+        g_rm_tex[i].tex = t;
+        g_rm_tex[i].alive = 1;
+        g_rm_tex[i].w = w;
+        g_rm_tex[i].h = h;
+        return i + 1;
+    }
+    return 0;
+}
+void rm_ui_texture_destroy(int handle) {
+    if (handle < 1 || handle > RM_TEX_MAX) return;
+    RmTexSlot *s = &g_rm_tex[handle - 1];
+    if (!s->tex || !s->alive) return;
+    s->alive = 0;
+    s->tex->WantDestroyNextFrame = true;  // ImGui sets WantDestroy, backend frees after ImageCount frames
+}
+void rm_ui_textures_reset(void) {
+    for (int i = 0; i < RM_TEX_MAX; i++)
+        if (g_rm_tex[i].tex && g_rm_tex[i].alive) {
+            g_rm_tex[i].alive = 0;
+            g_rm_tex[i].tex->WantDestroyNextFrame = true;
+        }
+}
+}
+
 
 // Item icon texture rect id in font atlas
 int g_encyclopedia_icon_id = -1;
@@ -209,6 +248,399 @@ static void set_open(bool open) {
     LOG("[overlay] forge %s, settings %s\n", open ? "open" : "closed", g_settings_open ? "open" : "closed");
 }
 
+static ImVec2 g_rm_origin, g_rm_content;
+static ImU32 rm_col(uint32_t c) { return IM_COL32((c >> 24) & 255, (c >> 16) & 255, (c >> 8) & 255, c & 255); }
+static ImVec2 rm_pt(float x, float y) { return ImVec2(g_rm_origin.x + x, g_rm_origin.y + y); }
+static RmTexSlot *rm_tex_slot(int handle) {
+    if (handle < 1 || handle > RM_TEX_MAX) return NULL;
+    RmTexSlot *s = &g_rm_tex[handle - 1];
+    return s->tex && s->alive ? s : NULL;
+}
+static void rm_tex_cleanup(void) {
+    if (!ImGui::GetCurrentContext()) return;
+    for (int i = 0; i < RM_TEX_MAX; i++) {
+        RmTexSlot *s = &g_rm_tex[i];
+        if (!s->tex || s->alive) continue;
+        if (s->tex->Status == ImTextureStatus_Destroyed) {
+            ImGui::UnregisterUserTexture(s->tex);
+            IM_DELETE(s->tex);
+            memset(s, 0, sizeof *s);
+        }
+    }
+}
+static void rm_ui_space_draw(float h) { ImGui::Dummy(ImVec2(0, h > 0 ? h : 0)); }
+static void rm_ui_rect_draw(float x, float y, float w, float h, uint32_t c) {
+    if (w > 0 && h > 0) ImGui::GetWindowDrawList()->AddRectFilled(rm_pt(x, y), rm_pt(x + w, y + h), rm_col(c));
+}
+static void rm_ui_line_draw(float x1, float y1, float x2, float y2, float th, uint32_t c) {
+    ImGui::GetWindowDrawList()->AddLine(rm_pt(x1, y1), rm_pt(x2, y2), rm_col(c), th > 0 ? th : 1.0f);
+}
+static void rm_ui_text_at_draw(float x, float y, const char *s, uint32_t c) {
+    if (s && *s) ImGui::GetWindowDrawList()->AddText(rm_pt(x, y), rm_col(c), s);
+}
+static void rm_ui_image_draw(int handle, float w, float h) {
+    RmTexSlot *s = rm_tex_slot(handle);
+    if (!s) return;
+    if (w <= 0) w = (float)s->w;
+    if (h <= 0) h = (float)s->h;
+    ImGui::Image(s->tex->GetTexRef(), ImVec2(w, h));
+}
+static void rm_ui_image_at_draw(int handle, float x, float y, float w, float h) {
+    RmTexSlot *s = rm_tex_slot(handle);
+    if (!s) return;
+    if (w <= 0) w = (float)s->w;
+    if (h <= 0) h = (float)s->h;
+    ImGui::GetWindowDrawList()->AddImage(s->tex->GetTexRef(), rm_pt(x, y), rm_pt(x + w, y + h));
+}
+static void hud_image(int handle, float x, float y, float x2, float y2,
+                      float u, float v, float u2, float v2, uint32_t color) {
+    RmTexSlot *s = rm_tex_slot(handle);
+    if (s) ImGui::GetForegroundDrawList()->AddImage(s->tex->GetTexRef(), {x,y}, {x2,y2}, {u,v}, {u2,v2}, rm_col(color));
+}
+static void hud_rect(float x, float y, float x2, float y2, uint32_t color, float rounding) {
+    ImGui::GetForegroundDrawList()->AddRectFilled({x,y}, {x2,y2}, rm_col(color), rounding);
+}
+static void hud_circle(float x, float y, float r, uint32_t color) {
+    if (r > 0) ImGui::GetForegroundDrawList()->AddCircleFilled({x,y}, r, rm_col(color));
+}
+static void hud_triangle(float x, float y, float x2, float y2, float x3, float y3, uint32_t color) {
+    ImGui::GetForegroundDrawList()->AddTriangleFilled({x,y}, {x2,y2}, {x3,y3}, rm_col(color));
+}
+static void hud_text(float x, float y, float size, uint32_t color, const char *text) {
+    if (text && size > 0) ImGui::GetForegroundDrawList()->AddText(ImGui::GetFont(), size, {x,y}, rm_col(color), text);
+}
+static void hud_measure(float size, const char *text, float *w, float *h) {
+    ImVec2 m = text && size > 0 ? ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0, text) : ImVec2();
+    if (w) *w = m.x;
+    if (h) *h = m.y;
+}
+static void rm_ui_progress_draw(float x, float y, float w, float h, float frac, uint32_t fg, uint32_t bg) {
+    if (w <= 0) return;
+    if (h <= 0) h = 8;
+    if (frac < 0) frac = 0;
+    if (frac > 1) frac = 1;
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(rm_pt(x, y), rm_pt(x + w, y + h), rm_col(bg));
+    if (frac > 0) dl->AddRectFilled(rm_pt(x, y), rm_pt(x + w * frac, y + h), rm_col(fg));
+}
+static float rm_ui_content_w_draw(void) { return g_rm_content.x; }
+static float rm_ui_content_h_draw(void) { return g_rm_content.y; }
+
+static void rm_ui_text_draw(const char *s) { ImGui::TextUnformatted(s ? s : ""); }
+static int rm_ui_button_draw(const char *l) { return ImGui::Button(l ? l : "") ? 1 : 0; }
+static int rm_ui_checkbox_draw(const char *l, int v) {
+    bool b = v != 0;
+    ImGui::Checkbox(l ? l : "", &b);
+    return b ? 1 : 0;
+}
+static double rm_ui_slider_draw(const char *l, double v, double mn, double mx, double st) {
+    float f = (float)v;
+    if (l) {
+        const float w = ImGui::GetContentRegionAvail().x;
+        ImGui::SetNextItemWidth(std::max(w * .32f, std::min(w * .58f,
+            w - ImGui::CalcTextSize(l, nullptr, true).x - ImGui::GetStyle().ItemInnerSpacing.x)));
+    }
+    ImGui::DragFloat(l ? l : "", &f, (float)(st > 0 ? st : 0.1), (float)mn, (float)mx, "%.2f");
+    return (double)f;
+}
+static int rm_ui_input_draw(const char *l, char *buf, int size) {
+    if (!buf || size < 2) return 0;
+    return ImGui::InputText(l ? l : "", buf, (size_t)size) ? 1 : 0;
+}
+static bool g_rm_tree[16];
+static int g_rm_tree_n;
+static int rm_ui_table_draw(const char *l, const char *data) {
+    char tmp[2048];
+    snprintf(tmp, sizeof tmp, "%s", data ? data : "");
+    const char *rows[33][8];
+    int ncols = 0, nrows = 0;
+    char *line = tmp;
+    while (line && *line && nrows < 33) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        if (*line) {
+            int c = 0;
+            char *p = line;
+            while (p && c < 8) {
+                char *bar = strchr(p, '|');
+                if (bar) *bar = 0;
+                rows[nrows][c++] = p;
+                p = bar ? bar + 1 : nullptr;
+            }
+            if (nrows == 0) ncols = c;
+            nrows++;
+        }
+        line = nl ? nl + 1 : nullptr;
+    }
+    if (nrows < 2 || ncols < 1) return -1;
+    int clicked = -1;
+    char id[160];
+    snprintf(id, sizeof id, "%s##rmtable", (l && *l) ? l : "table");
+    if (ImGui::BeginTable(id, ncols, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY, ImVec2(0, 120))) {
+        for (int c = 0; c < ncols; c++) ImGui::TableSetupColumn(rows[0][c]);
+        ImGui::TableHeadersRow();
+        for (int r = 1; r < nrows; r++) {
+            ImGui::TableNextRow();
+            for (int c = 0; c < ncols; c++) {
+                ImGui::TableSetColumnIndex(c);
+                if (ImGui::Selectable(rows[r][c], false, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap)) clicked = r - 1;
+            }
+        }
+        ImGui::EndTable();
+    }
+    return clicked;
+}
+static int rm_ui_tree_draw(const char *l) {
+    bool open = ImGui::TreeNode(l ? l : "tree");
+    if (g_rm_tree_n < 16) g_rm_tree[g_rm_tree_n++] = open;
+    return open ? 1 : 0;
+}
+static void rm_ui_tree_end_draw(void) {
+    if (g_rm_tree_n > 0) {
+        if (g_rm_tree[--g_rm_tree_n]) ImGui::TreePop();
+    }
+}
+static int rm_ui_select_draw(const char *l, const char *opts, int idx) {
+    char tmp[512];
+    snprintf(tmp, sizeof tmp, "%s", opts ? opts : "");
+    const char *items[32];
+    int n = 0;
+    char *p = tmp;
+    while (p && *p && n < 32) {
+        char *bar = strchr(p, '|');
+        if (bar) *bar = 0;
+        if (*p) items[n++] = p;
+        p = bar ? bar + 1 : nullptr;
+    }
+    if (n < 1) return idx;
+    if (idx < 0 || idx >= n) idx = 0;
+    ImGui::Combo(l ? l : "", &idx, items, n);
+    return idx;
+}
+
+
+static uint32_t gu_style_draw(unsigned op, const void *data, unsigned count, uint32_t value, float width) {
+    if (op == 7) {
+        ImVec2 origin;
+        memcpy(&origin, data, sizeof origin);
+        if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !(width > 0 && width < 512)) return 0;
+        const char *s = static_cast<const char *>(data) + sizeof origin;
+        ImGui::GetForegroundDrawList()->AddText(nullptr, width, origin, value, s, s + count);
+        return 1;
+    }
+    if (op != 6 || count != 2 || !(width >= 0 && width < 128)) return 0;
+    ImVec2 points[2];
+    memcpy(points, data, sizeof points);
+    for (const auto &p : points)
+        if (!std::isfinite(p.x) || !std::isfinite(p.y)) return 0;
+    ImGui::GetForegroundDrawList()->AddRectFilled(points[0], points[1], value, width);
+    return 1;
+}
+
+#define FONT_MAX (64u << 20)
+#define RM_FONT_MAX RM_UI_FONT_MAX
+struct RmFontSlot { ImFont *font; float size; int alive; };
+static RmFontSlot g_rm_fonts[RM_FONT_MAX];
+static char g_rm_font_err[240];
+static int g_rm_font_push_depth;
+static bool g_rm_in_panel_draw;
+#define FONT_PAD (256u << 10)
+static uint32_t be16(const unsigned char *p) { return (uint32_t)p[0] << 8 | p[1]; }
+static uint32_t be32(const unsigned char *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+static const char *font_problem(const unsigned char *d, size_t n, int font_no, bool from_mod) {
+    if (n < 12) return "too short";
+    if (n > FONT_MAX) return "too large";
+    size_t off = 0;
+    if (!memcmp(d, "ttcf", 4)) {
+        if (font_no < 0 || 12 + 4 * ((size_t)font_no + 1) > n || (uint32_t)font_no >= be32(d + 8)) return "no such face";
+        off = be32(d + 12 + 4 * (size_t)font_no);
+    } else if (font_no != 0) {
+        return "no such face";
+    }
+    if (off + 12 > n) return "its table directory is outside the file";
+    uint32_t version = be32(d + off);
+    if (version != 0x00010000 && version != 0x74727565 && version != 0x4F54544F)  // (1.0, 'true', 'OTTO')
+        return "not a TrueType / OpenType font";
+    size_t nt = be16(d + off + 4);
+    if (!nt || off + 12 + 16 * nt > n) return "its table directory is outside the file";
+    struct Table { char tag[5]; size_t at, len; bool found; };
+    Table t[] = {{"cmap"}, {"head"}, {"hhea"}, {"hmtx"}, {"maxp"}, {"loca"}, {"glyf"}, {"CFF "}};
+    enum { CMAP, HEAD, HHEA, HMTX, MAXP, LOCA, GLYF, CFF };
+    for (size_t i = 0; i < nt; i++) {
+        const unsigned char *r = d + off + 12 + 16 * i;
+        size_t at = be32(r + 8), len = be32(r + 12);
+        if (at > n || len > n - at) return "a table is outside the file";
+        for (Table &e : t)  // (the first of a tag, as stb_truetype takes)
+            if (!e.found && !memcmp(r, e.tag, 4)) e.at = at, e.len = len, e.found = true;
+    }
+    for (int k : {CMAP, HEAD, HHEA, HMTX, MAXP})
+        if (!t[k].found) return "a table it needs is missing";
+    if (!t[GLYF].found && !t[CFF].found) return "no glyphs (glyf / CFF)";
+    if (!t[GLYF].found && t[CFF].len < 4) return "its CFF table is too short";
+    if (t[HEAD].len < 54 || t[HHEA].len < 36 || t[MAXP].len < 6 || t[CMAP].len < 4) return "a table is too short";
+    size_t glyphs = be16(d + t[MAXP].at + 4), metrics = be16(d + t[HHEA].at + 34);
+    if (!metrics || metrics > glyphs || 4 * metrics + 2 * (glyphs - metrics) > t[HMTX].len)
+        return "its metrics (hmtx) don't cover its glyphs";
+    // the cmap's subtables (stb_truetype picks one of them)
+    const unsigned char *cmap = d + t[CMAP].at;
+    size_t subtables = be16(cmap + 2);
+    if (4 + 8 * subtables > t[CMAP].len) return "its cmap is too short";
+    for (size_t i = 0; i < subtables; i++) {
+        size_t at = be32(cmap + 4 + 8 * i + 4);
+        if (at + 8 > t[CMAP].len) return "a cmap subtable is outside the cmap";
+        uint32_t format = be16(cmap + at);
+        size_t len = format == 8 || format == 10 || format == 12 || format == 13 ? be32(cmap + at + 4)
+                   : format == 14 ? be32(cmap + at + 2) : be16(cmap + at + 2);
+        if (from_mod && len > t[CMAP].len - at) return "a cmap subtable is outside the cmap";
+    }
+    if (t[GLYF].found) {  // (TrueType outlines: every glyph's place in glyf, from loca)
+        uint32_t format = be16(d + t[HEAD].at + 50);
+        if (!t[LOCA].found || format > 1) return "no glyph index (loca)";
+        size_t size = format ? 4 : 2;
+        if ((glyphs + 1) * size > t[LOCA].len) return "its glyph index (loca) is too short";
+        const unsigned char *loca = d + t[LOCA].at;
+        for (size_t g = 0; g < glyphs; g++) {
+            size_t a = format ? be32(loca + 4 * g) : 2 * be16(loca + 2 * g);
+            size_t b = format ? be32(loca + 4 * g + 4) : 2 * be16(loca + 2 * g + 2);
+            if (a > t[GLYF].len || b > t[GLYF].len || (a != b && a + 10 > t[GLYF].len)) return "a glyph is outside glyf";
+        }
+    }
+    return nullptr;
+}
+
+// The font for ImGui: a copy in ImGui's memory (the atlas keeps it for the glyphs it loads later, and frees it with
+// IM_FREE), FONT_PAD zero bytes after it (font_problem)
+static void *font_for_imgui(const void *file, size_t n) {
+    unsigned char *owned = (unsigned char *)IM_ALLOC(n + FONT_PAD);
+    memcpy(owned, file, n);
+    memset(owned + n, 0, FONT_PAD);
+    return owned;
+}
+
+static void rm_font_fail(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_rm_font_err, sizeof g_rm_font_err, fmt, ap);
+    va_end(ap);
+    LOG("[rm] ui font: %s\n", g_rm_font_err);
+}
+static int rm_ui_font_add_data(const void *data, uint32_t len, float size_px) {
+    g_rm_font_err[0] = 0;
+    if (!ImGui::GetCurrentContext()) { rm_font_fail("overlay is not initialized"); return 0; }
+    if (g_rm_in_panel_draw) { rm_font_fail("load fonts in rmod_init or host.frame, not inside a panel/HUD draw"); return 0; }
+    if (!data || len < 128 || len > FONT_MAX) { rm_font_fail("font data must be 128 B .. 64 MiB"); return 0; }
+    float size = size_px > 0 ? size_px : g_font_size;
+    if (size < 6 || size > 128) { rm_font_fail("font size must be 6..128 px (got %.1f)", (double)size); return 0; }
+    const char *why = font_problem((const unsigned char *)data, len, 0, true);
+    if (why) { rm_font_fail("not a font ImGui can read: %s", why); return 0; }
+    int slot = -1;
+    for (int i = 0; i < RM_FONT_MAX; i++) if (!g_rm_fonts[i].alive) { slot = i; break; }
+    if (slot < 0) { rm_font_fail("no free font slot (at most %d custom fonts)", RM_FONT_MAX); return 0; }
+    void *owned = font_for_imgui(data, len);
+    if (!owned) { rm_font_fail("out of memory"); return 0; }
+    ImFontConfig cfg;
+    cfg.SizePixels = size;
+    ImFont *f = ImGui::GetIO().Fonts->AddFontFromMemoryTTF(owned, (int)len, size, &cfg);
+    if (!f) { rm_font_fail("ImGui rejected the font"); return 0; }
+    g_rm_fonts[slot] = {f, size, 1};
+    return slot + 1;
+}
+static int rm_ui_font_add(const void *data, uint32_t len, float size_px) {
+    return rm_ui_font_add_data(data, len, size_px);
+}
+static int rm_ui_font_add_builtin(const char *name, float size_px) {
+    g_rm_font_err[0] = 0;
+    if (!name || !*name) { rm_font_fail("builtin font name required (jetbrains, cjk, emoji)"); return 0; }
+    const char *base = name;
+    while (*base == '@') base++;
+    char low[32];
+    size_t i = 0;
+    for (; base[i] && i + 1 < sizeof low; i++) low[i] = (char)tolower((unsigned char)base[i]);
+    low[i] = 0;
+    ImFont *font = ImGui::GetIO().FontDefault;
+    if (!strcmp(low, "cjk") || !strcmp(low, "emoji")) font = g_hud_font ? g_hud_font : font;
+    else if (strcmp(low, "jetbrains") && strcmp(low, "ui") && strcmp(low, "default")) return 0;
+    if (!font) return 0;
+    const float size = size_px > 0 ? size_px : g_font_size;
+    if (size < 6 || size > 128) return 0;
+    for (int j = 0; j < RM_FONT_MAX; ++j) {
+        if (!g_rm_fonts[j].alive) {
+            g_rm_fonts[j] = {font, size, 1};
+            return j + 1;
+        }
+    }
+    return 0;
+}
+static int rm_ui_font_push(int handle) {
+    if (handle < 1 || handle > RM_FONT_MAX) return 0;
+    RmFontSlot *s = &g_rm_fonts[handle - 1];
+    if (!s->alive || !s->font) return 0;
+    ImGui::PushFont(s->font, s->size);
+    g_rm_font_push_depth++;
+    return 1;
+}
+static void rm_ui_font_pop(void) {
+    if (g_rm_font_push_depth > 0) {
+        ImGui::PopFont();
+        g_rm_font_push_depth--;
+    }
+}
+static const char *rm_ui_font_last_error(void) { return g_rm_font_err; }
+static const RmUiFontOps g_rm_font_ops = {rm_ui_font_add, rm_ui_font_add_builtin, rm_ui_font_push, rm_ui_font_pop,
+                                          rm_ui_font_last_error};
+static void rm_ui_font_bind_overlay(void) { rm_ui_font_bind(&g_rm_font_ops); }
+
+static void draw_runtime_mods748(void *cpu) {
+    rm_tex_cleanup();
+    const auto display = ImGui::GetIO().DisplaySize;
+    if (gu_styles_have_hud()) gu_styles_draw(cpu, gu_style_draw, display.x, display.y);
+    const RmUiDrawOps ops = {
+        rm_ui_text_draw, rm_ui_button_draw, rm_ui_checkbox_draw, rm_ui_slider_draw,
+        rm_ui_input_draw, rm_ui_select_draw, rm_ui_table_draw, rm_ui_tree_draw, rm_ui_tree_end_draw,
+        rm_ui_space_draw, rm_ui_rect_draw, rm_ui_line_draw, rm_ui_text_at_draw, rm_ui_image_draw,
+        rm_ui_image_at_draw, rm_ui_progress_draw, rm_ui_content_w_draw, rm_ui_content_h_draw
+    };
+    rm_ui_draw_bind(&ops);
+    const RmHudFrame hud = {sizeof(RmHudFrame), RM_HUD_VERSION, display.x, display.y, g_open ? 1 : 0,
+                            hud_image, hud_rect, hud_circle, hud_triangle, hud_text, hud_measure};
+    for (int i = runtime_mods_ui_panel_count() - 1; i >= 0; --i) {
+        g_rm_in_panel_draw = true;
+        const int depth = g_rm_font_push_depth;
+        const int font_handle = runtime_mods_ui_panel_font(i);
+        if (font_handle) rm_ui_font_push(font_handle);
+        const bool drew_hud = runtime_mods_ui_draw_hud(i, &hud) != 0;
+        while (g_rm_font_push_depth > depth) rm_ui_font_pop();
+        g_rm_in_panel_draw = false;
+        if (drew_hud) continue;
+        const char *title = runtime_mods_ui_panel_title(i);
+        if (!title) continue;
+        bool open = true;
+        ImGui::PushID(i);
+        float x = 0, y = 0;
+        if (runtime_mods_ui_panel_pos(i, &x, &y)) ImGui::SetNextWindowPos(ImVec2(x, y));
+        if (runtime_mods_ui_panel_size(i, &x, &y)) ImGui::SetNextWindowSize(ImVec2(x, y));
+        if (runtime_mods_ui_panel_page(i)) {
+            const ImGuiViewport *vp = ImGui::GetMainViewport();
+            ImGui::SetNextWindowPos(vp->WorkPos);
+            ImGui::SetNextWindowSize(vp->WorkSize);
+        }
+        if (ImGui::Begin(title, &open, runtime_mods_ui_panel_input(i) ? 0 : ImGuiWindowFlags_NoInputs)) {
+            g_rm_origin = ImGui::GetCursorScreenPos();
+            g_rm_content = ImGui::GetContentRegionAvail();
+            int saved_depth = g_rm_font_push_depth;
+            int font = runtime_mods_ui_panel_font(i);
+            if (font) rm_ui_font_push(font);
+            g_rm_in_panel_draw = true;
+            runtime_mods_ui_panel_draw(i);
+            while (g_rm_font_push_depth > saved_depth) rm_ui_font_pop();
+            g_rm_in_panel_draw = false;
+        }
+        ImGui::End();
+        ImGui::PopID();
+        if (!open) runtime_mods_ui_panel_close(i);
+    }
+    rm_ui_draw_bind(nullptr);
+}
 static std::atomic<int> g_face_positions[4] = {1, 0, 3, 2};
 void overlay_face_positions(const int positions[4]) {
     for (int i = 0; i < 4; ++i) g_face_positions[i] = positions[i];
@@ -279,11 +711,11 @@ bool overlay_event(const SDL_Event *e) {
         overlay_toggle_settings();
         return true;
     }
-    if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat && (int)e->key.scancode == g_menu_key) {
+    if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat && (int)e->key.scancode == config_live_forge_key()) {
         set_open(!g_forge_open);
         return true;
     }
-    if (!g_open && !host_input_mouse_free()) return false;
+    if (!g_open && !host_input_mouse_free() && !runtime_mods_ui_input_any()) return false;
     SDL_Window *w = ui_window();
     float density = w ? SDL_GetWindowPixelDensity(w) : 1.0f;  // (ImGui works in the image's pixels)
     Ev v = {};
@@ -778,6 +1210,7 @@ void overlay_init(const char *font_path, float font_size, int menu_key) {
 #endif
     std::lock_guard<std::mutex> l(g_frame_lock);
     context_init(font_path, font_size);
+    rm_ui_font_bind_overlay();
     bool font = font_path && ImGui::GetIO().FontDefault;
     g_menu_key = menu_key;
     g_enabled = true;
@@ -1017,7 +1450,7 @@ static void draw_paused() {
     ImDrawList *dl = ImGui::GetBackgroundDrawList();
     ImVec2 p0 = vp->Pos, p1(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y);
     dl->AddRectFilled(p0, p1, IM_COL32(0, 0, 0, 140));
-    const char *text = settings_text(config_language(), "PAUSED");
+    const char *text = "已暂停 · 点击中央继续";
     ImFont *font = ImGui::GetFont();
     float size = std::max(vp->Size.y * .075f, 24.f);
     ImVec2 ts = font->CalcTextSizeA(size, FLT_MAX, 0, text);
@@ -1268,7 +1701,9 @@ void overlay_frame(void *cpu) {
         forge_imgui_init(cpu);
     }
     if (!g_settings_open && !encyclopedia_visible()) { bool closed = false; settings_panel(&closed); }
-    bool open = g_open, free_render = g_plugins_init && forge_plugins_have(FORGE_IMGUI_FREE_RENDER);
+    bool open = g_open || runtime_mods_ui_input_any(), free_render =
+        (g_plugins_init && forge_plugins_have(FORGE_IMGUI_FREE_RENDER)) ||
+        runtime_mods_ui_panel_count() || gu_styles_have_hud();
     uint64_t now = SDL_GetTicksNS();
     bool notice = notice_due(now);
     char line[256];
@@ -1306,6 +1741,7 @@ void overlay_frame(void *cpu) {
     bool under = g_forge_over || encyclopedia_visible();  // (the settings wait under Forge's menu: neither drawn nor given input)
     if (!under) settings_panel_before_frame(g_settings_open);
     ImGui::NewFrame();
+    draw_runtime_mods748(cpu);
 #ifdef __ANDROID__
     if (!g_forge_open) g_forge_drag = {};
 #endif
@@ -1325,10 +1761,11 @@ void overlay_frame(void *cpu) {
         if (ImGui::IsKeyPressed(ImGuiKey_AppBack, false) ||
             (forge_idle && (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) ||
                             ImGui::IsKeyPressed(ImGuiKey_Escape, false)))) keep = false;
+        const float forge_scale = config_live_forge_scale() / 100.0f;
         ImGuiWindowFlags forge_flags = 0;
 #ifdef __ANDROID__
         // Scope phone sizing to the menu; plugins' free-render HUD keeps Forge's original scale.
-        ImGui::PushFont(nullptr, std::max(22.0f, g_base_style.FontSizeBase));
+        ImGui::PushFont(nullptr, std::max(22.0f, g_base_style.FontSizeBase) * forge_scale);
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12 * scale, 13 * scale));
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(12 * scale, 13 * scale));
         ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, ImVec2(8 * scale, 6 * scale));
@@ -1336,7 +1773,7 @@ void overlay_frame(void *cpu) {
         ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, 32 * scale);
         const ImGuiViewport *vp = ImGui::GetMainViewport();
         float margin = std::min(vp->WorkSize.x, vp->WorkSize.y) * .03f;
-        ImVec2 size(std::min(vp->WorkSize.x - 2 * margin, 1280 * scale), vp->WorkSize.y - 2 * margin);
+        ImVec2 size(std::min(vp->WorkSize.x - 2 * margin, 1280 * scale * forge_scale), vp->WorkSize.y - 2 * margin);
         ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + (vp->WorkSize.x - size.x) * .5f, vp->WorkPos.y + margin), ImGuiCond_Always);
         ImGui::SetNextWindowSize(size, ImGuiCond_Always);
         ImGui::SetNextWindowCollapsed(false, ImGuiCond_Always);

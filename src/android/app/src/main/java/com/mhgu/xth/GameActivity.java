@@ -33,7 +33,6 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.util.Arrays;
 
 /**
  * MHGU: la actividad de SDL que arranca el runtime (libmain.so, SDL_main en runtime/main.c).
@@ -640,7 +639,10 @@ public class GameActivity extends SDLActivity {
         if (activity != null) activity.runOnUiThread(() -> activity.startActivity(new Intent(activity, CloudActivity.class).putExtra(EXTRA_LANGUAGE, language)));
     }
 
+    private AssetInstaller752 assetInstaller752;
+
     private void prepareFiles() {
+        long prepareStart752 = android.os.SystemClock.elapsedRealtimeNanos();
         SaveLayout.prepare(this);
         CloudCore.applyPending(this);
         SaveImportActivity.applyPending(this);  // (before the game: Ajustes -> Importar partida)
@@ -648,7 +650,6 @@ public class GameActivity extends SDLActivity {
         if (app == null) app = getFilesDir();
         new File(app, "data").mkdirs();  // (los archivos del juego: no se mueven con la carpeta de archivos)
         File home = FilesFolder.get(this);  // (la elegida por el jugador, o la propia de la app)
-        HbgInstall657.prepare(this,home);
         // A factory reset includes launcher child-page credentials/preferences too.
         // Keep folder selection and save data; native consumes the same marker later.
         if (new File(home, ".format_pending").isFile()) {
@@ -667,7 +668,6 @@ public class GameActivity extends SDLActivity {
         new File(home, "cheats").mkdirs();
         copyAsset("pipelines.list", new File(home, "pipelines.list"));
         copyAsset("cjk.ttf", new File(home, "cjk.ttf"));
-        // Public source edition does not distribute optional Forge binary assets.
         // los trucos opcionales del port (comer / beber más rápido): la primera vez, apagados (cheats/_off.txt: el
         // runtime enciende todo truco que encuentra salvo los listados ahí; la pestaña Trucos lo reescribe)
         // (una sola vez: si el jugador lo borra o lo renombra con '_', no vuelve)
@@ -684,42 +684,21 @@ public class GameActivity extends SDLActivity {
                 }
             }
         }
+        Log.i(TAG, "[boot752] prepare_files_ms="
+                + (android.os.SystemClock.elapsedRealtimeNanos() - prepareStart752) / 1000000.0
+                + " " + (assetInstaller752 == null ? "assets=none" : assetInstaller752.summary()));
     }
 
-    private void prepareForgeAssets() {
-        // Built-in defaults live outside the player's mods; their RomFS files still take precedence.
-        String root = "forge-v2.0.0/romfs/nativeNX/forge/";
-        for (String name : new String[] {"config.ini", "fonts/Roboto-Medium.ttf",
-                "shaders/imgui_vert.vsh", "shaders/imgui_frag.fsh", "shaders/compiled/imgui.fbin"}) {
-            String asset = root + name;
-            File target = new File(getFilesDir(), asset);
-            target.getParentFile().mkdirs();
-            copyAsset(asset, target);
-        }
-    }
-
-    private boolean copyAsset(String name, File to) {  // (false: it could not be copied)
-        try (InputStream in = getAssets().open(name)) {
-            ByteArrayOutputStream data = new ByteArrayOutputStream();
-            byte[] buf = new byte[1 << 16];
-            int n;
-            while ((n = in.read(buf)) > 0) data.write(buf, 0, n);
-            byte[] want = data.toByteArray();
-            if (to.exists() && to.length() == want.length) {  // (length alone cannot see same-size stale content)
-                byte[] have = new byte[want.length];
-                try (InputStream old = new FileInputStream(to)) {
-                    int off = 0;
-                    while (off < have.length && (n = old.read(have, off, have.length - off)) > 0) off += n;
-                    if (off == have.length && Arrays.equals(have, want)) return true;
-                }
+    private boolean copyAsset(String name, File to) {
+        if (assetInstaller752 == null) {
+            AssetInstaller752.Source source = asset -> getAssets().open(asset);
+            try { assetInstaller752 = AssetInstaller752.load(source, getAssets().open("launch-assets752.tsv")); }
+            catch (java.io.IOException e) {
+                Log.w(TAG, "Launch manifest unavailable; using streaming comparison", e);
+                assetInstaller752 = AssetInstaller752.withoutManifest(source);
             }
-            try (OutputStream out = new FileOutputStream(to)) {
-                out.write(want);
-            }
-            return true;
-        } catch (Exception e) {
-            Log.w(TAG, "asset " + name + ": " + e);
-            return false;
         }
+        try { assetInstaller752.ensure(name, to); return true; }
+        catch (Exception e) { Log.w(TAG, "asset " + name + ": " + e); return false; }
     }
 }

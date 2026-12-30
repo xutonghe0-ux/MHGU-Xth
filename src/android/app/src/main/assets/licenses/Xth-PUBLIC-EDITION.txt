@@ -1,4 +1,4 @@
-Xth 0.2.8 / fix658-public
+Xth 0.2.9 / fix768
 
 Combined public source edition: GPL-3.0-or-later.
 Copyright (c) 2026 XTH and the respective contributors.
@@ -6,4 +6,4 @@ Source: https://github.com/xutonghe0-ux/MHGU-Xth
 
 See Xth-GPL-3.0.txt and the preserved third-party notices. No rights to game programs, game assets, trademarks or Lossless.dll are granted. Public-edition generic pixel assets and app/chat icons are original replacements licensed GPL-3.0-or-later.
 
-This is a modified source edition derived from fix657. It does not contain the original embedded game graphics or encyclopedia dataset, and excludes the Junrar dependency. Historical notices may describe components no longer included.
+This is a modified source edition derived from fix768. It does not contain the original embedded game graphics or encyclopedia dataset, and excludes the Junrar dependency. Historical notices may describe components no longer included.

@@ -37,6 +37,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <sys/stat.h>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -53,6 +54,7 @@
 #include "ordered_combo.h"
 #include "auto_run.h"
 extern "C" {
+#include "romfs.h"
 extern volatile uint64_t g_present_count;
 #include "../updater/updater.h"
 uint64_t plat_now_ns(void);
@@ -66,7 +68,11 @@ uint32_t xa_poll604(void);
 void slash_set606(uint32_t,int);
 int weapon_followups569(uint32_t);
 void trace_y573(void);
+float weapon_command_frame714(uint32_t h);
+bool weapon_chord_pending720(void);
 unsigned swipe_window583(uint32_t,int,float*);
+bool preinput_blocked721(uint32_t,int,int);
+unsigned preinput_table721(uint32_t);
 unsigned slash_window582(uint32_t,int,float*);
 int slash_held582(uint32_t);
 void slash_axes579(uint32_t,int,int*,int*);
@@ -76,6 +82,8 @@ int weapon_drawn(void);  // (hle/weapon.c: 1 the weapon out, 0 sheathed, -1 not 
 #include "hle/itembar.h"
 #include "hle/hudbar.h"
 #include "hle/menuptr.h"
+#include "hle/reward_receipt.h"
+#include "reward_names.h"
 #include "hle/mousecam.h"
 #include "hunter_touch548.h"
 #include "hle/se_sound.h"
@@ -95,6 +103,7 @@ extern "C" bool prompt_active529(void);
 extern "C" unsigned prompt_epoch529(void);
 extern "C" int prompt_hit529(float,float);
 extern "C" void prompt_choose529(int,unsigned);
+extern "C" bool palico_three_pages711(void);
 extern "C" bool palico_active527(void);
 extern "C" bool palico_color527(void);
 extern "C" unsigned palico_epoch_get527(void);
@@ -1114,7 +1123,7 @@ bool load_layout_file(Layout *out, const char *path, char *name = nullptr, Confi
             if(!std::isfinite(as615) || as615<.5f || as615>2.5f){close657();return false;}
             layout.ammoScale615=as615;continue;
         }
-        if(sscanf(line,"keys614 %2d %3d %3d %c",&ry614,&vu614,&vd614,&extra)==3){
+        if(sscanf(line,"keys614 %2d %4d %4d %c",&ry614,&vu614,&vd614,&extra)==3){
             if((unsigned)ry614>1 || vu614< -1 || vd614< -1 ||
                (vu614>=0 && !swipe_allowed569(-1,vu614)) || (vd614>=0 && !swipe_allowed569(-1,vd614))){close657();return false;}
             layout.reverseY614=ry614;layout.vol614[0]=vu614;layout.vol614[1]=vd614;continue;
@@ -1770,7 +1779,7 @@ Zones zones(void) {
 }
 
 // ------------------------------------------------------------------ fingers (host main thread)
-enum Kind { F_NONE, F_ARC543, F_BUTTON, F_STICK, F_RSTICK, F_RSTICK_R, F_CAMERA, F_MENU, F_ITEM, F_ARTS, F_TARGET, F_EDIT, F_GAME_MENU, F_EDIT_PANEL, F_QBACK, F_EQUIP434, F_CUSTOM_ITEM, F_BOMB, F_AMMO_GESTURE, F_WHEEL, F_SIMPLE, F_EDGE, F_APPEAR445, F_TOWN504, F_TAP504, F_LANG567, F_PAD567, F_KEEP585, F_DOCK597 };
+enum Kind { F_NONE, F_ARC543, F_BUTTON, F_STICK, F_RSTICK, F_RSTICK_R, F_CAMERA, F_MENU, F_ITEM, F_ARTS, F_TARGET, F_EDIT, F_GAME_MENU, F_EDIT_PANEL, F_QBACK, F_EQUIP434, F_CUSTOM_ITEM, F_BOMB, F_AMMO_GESTURE, F_WHEEL, F_SIMPLE, F_EDGE, F_APPEAR445, F_TOWN504, F_TAP504, F_LANG567, F_PAD567, F_KEEP585, F_DOCK597, F_CONFIRM700 };
 #include "swipe604.h"
 #include "hold_x617.h"
 struct Finger {
@@ -1797,11 +1806,14 @@ struct Finger {
     bool slide_committed;
     bool radial;
     int radial_stage;
+    int customSlot, customAction, swipeSign;
+    float swipePeak;
     // Input geometry frozen at contact. Drawing consumes a copy of raw coordinates.
     float radial_cx,radial_cy,radial_inner,radial_outer,radial_w,radial_h;
     bool drawn544,artSent544;
     bool holdInner558;
     bool yStarted574;
+    bool longYBeforeSwipe761;
 
     uint64_t radial_sent;
     int adaptive_choice;
@@ -1848,7 +1860,36 @@ enum { E_SMALLER, E_BIGGER, E_OPACITY_DOWN, E_OPACITY_UP, E_WEAPON,
        E_SPACER_3, E_SPACER_4,
 #endif
        E_RESET, E_CANCEL, E_SAVE, E_COUNT };
+struct GestureOutput {
+    int action = 0;
+    int x = 0, y = 0;
+    bool pending = false, latched = false, pressed = false, started = false;
+    uint64_t until = 0, deadline = 0, afterSource = 0;
+    uint32_t queuedHunter=0, preSample=0;
+    uint32_t sourceAction=0, sourceTable=0, settleSample=0;
+    bool settleSource=false;
+    bool waiting=false;
+    uint64_t source = 0, sourceReleaseTime = 0;
+    uint32_t sourceSample = 0;
+    bool sourceReleased = false;
+    uint64_t releaseChord = 0;
+    bool valorEntered=false, valorReleased=false;
+    bool valorImmediate761=false;
+    uint32_t valorSample=0;
+    uint64_t valorReleaseTime=0;
+    RepeatA656 repeat;
+    uint32_t repeatSample = 0;
+    uint64_t repeatChanged = 0;
+};
+
+struct GesturePreInputWindow {
+    uint32_t hunter=0, action=0, table=0;
+    float frame=0;
+    bool blocked=false, delivered=false;
+};
 struct State {
+    GestureOutput outputs[18];
+    GesturePreInputWindow preInput[64];
     uint64_t edge_until[2], edge_mask[2];
     uint16_t shortcut_item = 176;  // Small Barrel Bomb until the player binds another item.
     bool shortcut_binding = false;
@@ -1931,6 +1972,7 @@ struct State {
     int layout_profile;
     int editor_profile = -1;
     unsigned readyArts553;
+    bool gestureDrawn760;
     int detected_weapon;
     bool save_failed;
     bool loaded, touched, auto_wait, typing, simple_r_held, simple_previous_hold;
@@ -1989,6 +2031,7 @@ bool art_touch_enabled(const State &s, const Zones &z) {
            z.n[TZ_ARTS] && !stale(z, TZ_ARTS);
 }
 std::atomic<bool> g_visible;
+#include "pause.h"
 static std::atomic<unsigned> volumeEvent614[2];
 static std::atomic<bool> volumeReady614;
 #ifdef __ANDROID__
@@ -2003,6 +2046,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_mhgu_xth_GameActivity_nativeVolum
     int action=config_volume614(i);
     if(!swipe_allowed569(-1,action) || action==SW_OFF556)return JNI_FALSE;
     // Mapping owns the physical key even while menus suspend gameplay input.
+    if(swipe_key(action)==SW_PAUSE664 && pause_resume())return JNI_TRUE;
     if(volumeReady614.load())volumeEvent614[i].store((unsigned(action)<<2)|3u);
     return JNI_TRUE;
 }
@@ -2055,7 +2099,8 @@ struct TapAfterUnlock {
     TapAfterUnlock *previous = pending_taps;
     uint64_t keys[32];
     unsigned count = 0;
-    bool strong=false,soft=false;
+    int strong=0;
+    bool soft=false;
     TapAfterUnlock() { pending_taps = this; }
     ~TapAfterUnlock() {
         pending_taps = previous;
@@ -2068,7 +2113,12 @@ void tap_due(uint64_t key) {
     if (q && q->count < 32) q->keys[q->count++]=key;
 }
 
-static void strong561(){if(pending_taps)pending_taps->strong=true;}
+static void rangeFeedback() {
+    if (pending_taps) pending_taps->strong=HAPTIC_RANGE;
+}
+static void arcFeedback680() {
+    if (pending_taps) pending_taps->strong=HAPTIC_ARC;
+}
 static bool face561(const Finger &f){
     return f.kind==F_BUTTON && !f.done && (f.radial || f.ctl==C_DODGE);
 }
@@ -2115,6 +2165,7 @@ void cancel_item_gestures(State &s) {
 
 void clear_layout_input(State &s) {
     s.rapidA656={};
+    for (auto &out : s.outputs) out = GestureOutput{};
     s.toggleR566=s.toggleZL570=false;
     s.pending569=s.arcNext569=0;
     s.shortcut_binding = false;
@@ -2134,23 +2185,59 @@ void clear_layout_input(State &s) {
 }
 
 // Launcher entrance positions are global, separate from weapon layout geometry.
-static void load_icon_docks655(Layout &l) {
-    FILE *f=fopen(l.weapon_profile==4?"touch_icon_docks_hbg657.txt":"touch_icon_docks655.txt","r");
-    if(!f)return;
-    dock597::Dock p,g; float gx,gy;
-    int n=fscanf(f,"%d %f %d %f %f %f",&p.edge,&p.along,&g.edge,&g.along,&gx,&gy);fclose(f);
-    if(n==6 && std::isfinite(gx) && std::isfinite(gy) && gx>=-2 && gx<=2 && gy>=-2 && gy<=2 && p.edge>=1 && p.edge<=4 && g.edge>=0 && g.edge<=4 &&
-       std::isfinite(p.along) && std::isfinite(g.along) && p.along>=0 && p.along<=1 && g.along>=0 && g.along<=1){l.padDock=p;l.gearDock=g;l.x[C_SETTINGS]=gx;l.y[C_SETTINGS]=gy;}
+static constexpr const char *icon_positions = "touch_icon_docks699.txt";
+
+static bool read_icon_positions(const char *path, Layout &layout) {
+    FILE *file = fopen(path, "r");
+    if (!file) return false;
+    dock597::Dock pad, gear;
+    float x, y;
+    int fields = fscanf(file, "%d %f %d %f %f %f", &pad.edge, &pad.along, &gear.edge, &gear.along, &x, &y);
+    fclose(file);
+    if (fields != 6 || !std::isfinite(x) || !std::isfinite(y) || fabsf(x)>2 || fabsf(y)>2 ||
+        pad.edge<1 || pad.edge>4 || gear.edge<0 || gear.edge>4 ||
+        !std::isfinite(pad.along) || !std::isfinite(gear.along) ||
+        pad.along<0 || pad.along>1 || gear.along<0 || gear.along>1) return false;
+    layout.padDock = pad;
+    layout.gearDock = gear;
+    layout.x[C_SETTINGS] = x;
+    layout.y[C_SETTINGS] = y;
+    return true;
 }
+
 static bool save_icon_docks655(const Layout &l) {
-    const char *tmp=l.weapon_profile==4?"touch_icon_docks_hbg657.tmp":"touch_icon_docks655.tmp";
-    const char *path=l.weapon_profile==4?"touch_icon_docks_hbg657.txt":"touch_icon_docks655.txt";
+    const char *tmp = "touch_icon_docks699.tmp";
+    const char *path = icon_positions;
     FILE *f=fopen(tmp,"w");if(!f)return false;
     int n=fprintf(f,"%d %.9g %d %.9g %.9g %.9g\n",l.padDock.edge,l.padDock.along,l.gearDock.edge,l.gearDock.along,l.x[C_SETTINGS],l.y[C_SETTINGS]);
     bool ok=fclose(f)==0 && n>0;
-    if(ok)ok=rename(tmp,path)==0;
+    if (ok) ok = layout_fs_rename(tmp, path);
     if(!ok)remove(tmp);
     return ok;
+}
+static void load_icon_docks655(Layout &layout) {
+    if (read_icon_positions(icon_positions, layout)) return;
+    // Both legacy profiles could contain factory defaults. Prefer a moved
+    // icon over a default, and the newer file when both have moved it.
+    const char *older = "touch_icon_docks655.txt";
+    const char *newer = "touch_icon_docks_hbg657.txt";
+    struct stat common{}, heavy{};
+    if (stat(older,&common)==0 && stat(newer,&heavy)==0 && common.st_mtime>heavy.st_mtime)
+        std::swap(older,newer);
+    bool first = read_icon_positions(older,layout);
+    auto pad = layout.padDock;
+    auto gear = layout.gearDock;
+    float gx = layout.x[C_SETTINGS], gy = layout.y[C_SETTINGS];
+    if (read_icon_positions(newer,layout)) {
+        if (first && layout.padDock.edge==dock597::Top && layout.padDock.along==.5f)
+            layout.padDock = pad;
+        if (first && !layout.gearDock.edge && gear.edge) {
+            layout.gearDock = gear;
+            layout.x[C_SETTINGS] = gx;
+            layout.y[C_SETTINGS] = gy;
+        }
+    } else if (!first) return;
+    if (!save_icon_docks655(layout)) fprintf(stderr,"[touch] icon position migration failed\n");
 }
 void install_layout(State &s, const Layout &layout, int profile) {
     ++g_layout_generation;
@@ -2205,12 +2292,12 @@ static const struct { int profile, action[14]; } presets568[] = {
     {13, {17, 22, 20, 22, 18, 22, 16, 16, 0, 19, 33, 16, 16, 16}}, // 盾斧
 };
 
-#include "hbg_default657.inc"
+#include "weapon_defaults766.inc"
 static Layout factory568(int profile) {
-    if(profile==4){
-        Layout hbg;
-        if(load_layout_file(&hbg,nullptr,nullptr,nullptr,4,HBG_DEFAULT657))return hbg;
-        fprintf(stderr,"[Xth] 0.2.8 HBG default payload rejected\n");
+    if (const char *payload = weaponDefault766(profile)) {
+        Layout layout;
+        if (load_layout_file(&layout, nullptr, nullptr, nullptr, profile, payload)) return layout;
+        fprintf(stderr, "[touch] built-in weapon layout rejected profile=%d\n", profile);
     }
     Layout l = defaults(COMMON_BASE);
     l.weapon_profile = profile;
@@ -2219,40 +2306,6 @@ static Layout factory568(int profile) {
     for (const auto &preset : presets568)
         if (preset.profile == profile) memcpy(l.swipe.action, preset.action, sizeof preset.action);
     return l;
-}
-
-// All automatic whole-control initialization from fix585 is retired.
-// Only the HBG profile is reset once for each package installation token.
-static bool migrate657() {
-    char token[160]={},previous[160]={};
-    FILE *f=fopen("touch_layouts/xth657.install","r");
-    if(f){fgets(token,sizeof token,f);fclose(f);}
-    if(!token[0])SDL_strlcpy(token,"0.2.8-fix657",sizeof token);
-    f=fopen("touch_layouts/xth657.done","r");
-    if(f){fgets(previous,sizeof previous,f);fclose(f);}
-    if(!strcmp(token,previous))return true;
-    Config current=config_editable(),parsed=current;
-    Layout layout;
-    if(!load_layout_file(&layout,nullptr,nullptr,&parsed,4,HBG_DEFAULT657))return false;
-    // Parsing also fills shared fields in its private copy. Commit only HBG combos.
-    memcpy(current.touch_weapon_combo[4],parsed.touch_weapon_combo[4],sizeof current.touch_weapon_combo[4]);
-    memcpy(current.touch_weapon_combo_pad[4],parsed.touch_weapon_combo_pad[4],sizeof current.touch_weapon_combo_pad[4]);
-    char path[96];layout_path(4,path,sizeof path);
-    if(layout_file_exists(path) && !layout_file_exists("touch_layouts/weapon_04/pre028-layout.txt") &&
-       !layout_fs_copy(path,"touch_layouts/weapon_04/pre028-layout.txt"))return false;
-    const char *stage="touch_layouts/weapon_04/default657.pending";
-    if(!save_layout_file(layout,stage,nullptr,&current))return false;
-    char error[256]={};
-    if(!config_save_with_companion(&current,stage,path,error,sizeof error)){
-        fprintf(stderr,"[Xth] 0.2.8 HBG default commit failed: %s\n",error);return false;
-    }
-    if(!save_icon_docks655(layout))return false;
-    const char *mark="touch_layouts/xth657.done.pending";
-    f=fopen(mark,"w");if(!f)return false;
-    bool okay=fputs(token,f)>=0;if(fclose(f))okay=false;
-    if(!okay || !layout_fs_rename(mark,"touch_layouts/xth657.done"))return false;
-    fprintf(stderr,"[Xth] 0.2.8 installation HBG defaults applied; other profiles preserved\n");
-    return true;
 }
 
 static int equipped568(int weapon, int fallback) {
@@ -2586,7 +2639,6 @@ void ensure_loaded(State &s) {
         if (fscanf(file,"%u",&id)==1 && id<=56) s.cat_shortcut=static_cast<uint16_t>(id);
         fclose(file);
     }
-    if (!migrate657()) fprintf(stderr, "[Xth] 0.2.8 HBG defaults migration failed\n");
     install_weapon_layout(s, 0);
 }
 
@@ -2761,6 +2813,19 @@ static void draw_ammo617(ImDrawList *dl,ImFont *font,const State &s,float w,floa
         dl->AddLine({x0+inset,y},{x1-inset,y},fade(IM_COL32(237,199,107,215),a),line);
     }
     for(int i=0;i<3;i++){
+        const float rowTop=top+cell*i;
+        const ImVec2 rowMin{x0+inset,rowTop+line},rowMax{x1-inset,rowTop+cell-line};
+        if(slots[i].internal || slots[i].siege){
+            const float middle=(rowMin.x+rowMax.x)*.5f;
+            if(slots[i].internal)
+                dl->AddRectFilled(rowMin,{slots[i].siege?middle:rowMax.x,rowMax.y},
+                                  fade(IM_COL32(28,76,129,242),a));
+            if(slots[i].siege)
+                dl->AddRectFilled({slots[i].internal?middle:rowMin.x,rowMin.y},rowMax,
+                                  fade(IM_COL32(31,102,58,242),a));
+        }
+        if(slots[i].loaded)
+            dl->AddRect(rowMin,rowMax,fade(IM_COL32(255,220,69,255),a),line,0,1.8f*line);
         std::string label=slots[i].id?ammo_name617(hud_name_lookup(slots[i].id),slots[i].count):"—";
         float size=cell*(i==1?.58f:.50f);
         const float available=std::max(1.f,x1-x0-cell*.18f-inset*2.f);
@@ -2905,6 +2970,8 @@ static void drawArc543(ImDrawList *dl,const Layout &l,float w,float h,float frac
     }
 }
 static bool arcEnabled543(const State &s) {
+    if(config_live_gesture556(8)==SW_OFF556 && config_live_gesture556(9)==SW_OFF556)
+        return false;
     return s.in_quest && swipe_drawn601() && !s.menu && !s.edit && !s.typing && !s.wheel_open &&
            g_visible && !overlay_menu_open() && config_live_touch_button_camera()==TOUCH_DRAG_RADIUS &&
            in_mode(C_LIGHT,false,true,ranged_layout_profile(control_profile(s)));
@@ -2933,7 +3000,9 @@ static void toggle_gyro615(State &s){
     save_active_layout(s);
 }
 static bool toggle570(State &s,int action){
+    if(action==SW_PAUSE664){pause_toggle();return true;}
     if(action==SW_GYRO615){toggle_gyro615(s);return true;}
+    if (action == KEY_NORMAL_GYRO) { config_toggle_normal_gyro(); return true; }
     if(action==SW_TOGGLE_R566){s.toggleR566=!s.toggleR566;return true;}
     if(action==SW_TOGGLE_ZL570){s.toggleZL570=!s.toggleZL570;return true;}
     return false;
@@ -2961,10 +3030,34 @@ static uint64_t gestureMask556(int action) {
         default:return 0;
     }
 }
+static int radialBase723(int control, bool drawn) {
+    if (control == C_SHEATHE) return drawn ? 10 : 12;
+    return (drawn ? 0 : 4) + (control == C_HEAVY ? 2 : 0);
+}
+static int radialBase723(const Finger &f) {
+    return radialBase723(f.ctl, f.drawn544);
+}
+static int radialBinding723(int slot){
+    const int action=config_live_gesture556(slot);
+    if(slot<0 || slot>=14 || slot==9 || !(slot&1))return action;
+    if(action>=SW_PRE_R569 && action<=SW_PRE_RX569){
+        static const int keys[]={0,6,4,SW_XA556,SW_RB556,SW_RX556};
+        return swipe_encode(OP_NOW,keys[action-SW_PRE_R569],TR_VALOR);
+    }
+    if(action==SW_PRE_STICK579)return swipe_encode(OP_NOW,SW_XA556,TR_VALOR_AXIS);
+    return action;
+}
 static int radialChoice556(const Finger &f){
-    if(f.ctl==C_SHEATHE)return config_live_gesture556((f.drawn544?10:12)+(f.radial_stage==2));
-    const int index=(f.drawn544?0:4)+(f.ctl==C_HEAVY?2:0)+(f.radial_stage==2);
-    return config_live_gesture556(index);
+    return radialBinding723(radialBase723(f)+(f.radial_stage==2));
+}
+static bool outerImmediate723(const Finger &f){
+    const int action=radialBinding723(radialBase723(f)+1);
+    return swipe_custom(action) && swipe_operation(action)==OP_NOW;
+}
+static bool reserveOuter723(const Finger &f){
+    const int action=radialBinding723(radialBase723(f)+1);
+    return swipe_custom(action) && (swipe_operation(action)==OP_NOW ||
+        swipe_trigger(action)==TR_VALOR || swipe_trigger(action)==TR_VALOR_AXIS);
 }
 static bool gestureArt556(State &s,int action,bool radial,uint64_t held=0,bool arc=false){
     const int slot=action-SW_ART1556;
@@ -2976,6 +3069,8 @@ static bool gestureArt556(State &s,int action,bool radial,uint64_t held=0,bool a
     tap_due(keys);
     return true;
 }
+static bool queueGuardDirection765(State &s, int key, int lx, int ly, bool drawn, uint64_t now);
+#include "gesture_output676.inc"
 static bool preY579(int a){
     return (a>=SW_PRE_R569 && a<=SW_PRE_RX569) || a==SW_PRE_STICK579;
 }
@@ -3048,22 +3143,47 @@ static void prepareSlash582(Pulse &p,uint32_t hunter,uint64_t now){
     p.from=now;p.until=now+110*MS;
     trace_y573();
 }
-static void direction561(State &s,Finger &f,int action,uint64_t now){
-    float dx=f.x-f.x0,dy=f.y0-f.y;
-    float m=hypotf(dx,dy);
-    if(m<.001f)return;
+static bool queueGuardDirection765(State &s, int key, int lx, int ly, bool drawn, uint64_t now) {
+    if (!lx && !ly) return false;
     const uint64_t face[]={B(BTN_X),B(BTN_A),B(BTN_B)};
-    uint64_t keys=B(BTN_R)|face[(action-SW_DX561)%3];
+    const uint64_t keys = B(BTN_R) | face[key - KEY_LANCE];
     for(auto &p:s.pulse)if(p.until<=now){
-        p={keys,now,now+500*MS,false,false,true,int(roundf(dx*32767.f/m)),int(roundf(dy*32767.f/m)),false,false,1,0};
-        p.drawnDirection601=f.drawn544;
+        p={keys,now,now+500*MS,false,false,true,lx,ly,false,false,1,0};
+        p.drawnDirection601=drawn;
         if(s.in_quest)arm583(p);
-        f.artSent544=true;
-        return;
+        fprintf(stderr, "[Xth] guard765 queued key=%d lx=%d ly=%d family=%d table=%u\n",
+                key, lx, ly, p.family583, p.action583);
+        return true;
     }
+    return false;
+}
+static void direction561(State &s, Finger &f, int action, uint64_t now) {
+    const float dx = f.x - f.x0, dy = f.y0 - f.y;
+    const float magnitude = hypotf(dx, dy);
+    if (magnitude < .001f) return;
+    if (queueGuardDirection765(s, KEY_LANCE + (action - SW_DX561) % 3,
+                               int(roundf(dx * 32767.f / magnitude)),
+                               int(roundf(dy * 32767.f / magnitude)), f.drawn544, now))
+        f.artSent544 = true;
 }
 // Normal inner gestures wait for release. Held chords follow the finger. Outer gestures commit exactly once even if charge changes.
 static uint64_t radial_input(State &s,Finger &f,uint64_t now,bool release) {
+    if(!release){
+        const int base=f.ctl==C_SHEATHE ? (f.drawn544?10:12) :
+                       (f.drawn544?0:4)+(f.ctl==C_HEAVY?2:0);
+        const auto holdOnRelease=[](int action){
+            return swipe_custom(action) && swipe_operation(action)==OP_HOLD_RELEASE;
+        };
+        const bool keepHeld=f.customSlot ? holdOnRelease(f.customAction) :
+            f.radial_stage ? holdOnRelease(radialChoice556(f)) :
+            holdOnRelease(config_live_gesture556(base)) || holdOnRelease(config_live_gesture556(base+1));
+        if(keepHeld){
+            if(!f.radial_sent){f.radial_sent=now;tap_due(finger_buttons(f));}
+            return finger_buttons(f);
+        }
+    }
+    if(!release && f.radial_stage==1 && reserveOuter723(f))return 0;
+    if (f.customSlot || (f.radial_stage && swipe_custom(radialChoice556(f)))) return 0;
     const int holdChoice617=f.radial_stage?radialChoice556(f):SW_OFF556;
     if(holdChoice617==SW_RAPID_A656){if(release)f.artSent544=true;return 0;}
     if(f.ctl==C_SHEATHE && f.radial_stage &&
@@ -3076,18 +3196,16 @@ static uint64_t radial_input(State &s,Finger &f,uint64_t now,bool release) {
         return out==1?B(BTN_Y):out==2?B(BTN_X):0;
     }
     f.holdX617={};
-    if(f.radial_stage && s.in_quest && !f.artSent544)f.drawn544=swipe_drawn601()!=0;
+    if(f.ctl!=C_SHEATHE && f.radial_stage && s.in_quest && !f.artSent544)f.drawn544=swipe_drawn601()!=0;
     if(f.radial_stage) {
         // Keep the source continuously down until UP. Crossing the outer
         // boundary cancels this hold before any inner binding is submitted.
         if(f.artSent544)return 0;
         const uint64_t held=f.radial_stage==1 && f.holdInner558 ? finger_buttons(f) : 0;
-        if(f.radial_stage==1){
-            const int choice=radialChoice556(f);
-            if(choice>=SW_DX561 && choice<=SW_UPB561){
-                if(release || choice<SW_UPX561)direction561(s,f,choice,now);
-                return 0;
-            }
+        const int choice=radialChoice556(f);
+        if (choice >= SW_DX561 && choice <= SW_UPB561) {
+            if (release || choice < SW_UPX561) direction561(s,f,choice,now);
+            return 0;
         }
         if(f.radial_stage==1 && radialChoice556(f)==SW_HOLDXA559){
             const uint64_t chord=B(BTN_X)|B(BTN_A);
@@ -3132,7 +3250,7 @@ static uint64_t radial_input(State &s,Finger &f,uint64_t now,bool release) {
             fprintf(stderr,"[Xth] Y579 queue stage=%d action=%d prefix=%d\n",f.radial_stage,action,int(s.prefix574));
             return 0;
         }
-        if(toggle570(s,action)){tap_due(action==SW_TOGGLE_R566?B(BTN_R):B(BTN_ZL));return 0;}
+        if(toggle570(s,action)){if(action==SW_PAUSE664)return 0;tap_due(action==SW_TOGGLE_R566?B(BTN_R):B(BTN_ZL));return 0;}
         if(action>=SW_ART1556 && action<=SW_ART3556){gestureArt556(s,action,true,held);return 0;}
         const uint64_t keys=gestureMask556(action);
         if(!keys)return 0;
@@ -4361,6 +4479,7 @@ void edit_event(State &s, const SDL_Event *e, float x, float y) {
                         s.layout = factory568(s.layout_profile);
                         s.saved = s.layout;
                     } else s.layout = defaults(COMMON_BASE);
+                    load_icon_docks655(s.layout);
                     resolve_layout_visibility_defaults(s.layout);
                     // Combo definitions are a separate editor draft, not Layout
                     // visibility flags. Reset only the selected weapon's row.
@@ -4912,7 +5031,9 @@ static bool finish486_hit(float x,float y,float w,float h){
 static std::atomic<uint64_t> loading_seen_ns;
 
 extern "C" void touch_loading_seen(void) {
-    loading_seen_ns.store(plat_now_ns(), std::memory_order_relaxed);
+    uint64_t now = plat_now_ns();
+    loading_seen_ns.store(now, std::memory_order_relaxed);
+    romfs_trace_loading_seen(now);
 }
 
 extern "C" bool touch_loading_active(void) {
@@ -5073,6 +5194,7 @@ static void outside_update529(){
         active=true;token=0x5410000000000003ull;
     }
     if(hubDetail571()){active=true;token=0x5710000000000001ull;}
+    if(gender701() && !prompt_active529() && visible_choice522()<0 && !menuptr_choice513()){active=true;token=0x7010000000000001ull;}
     outsideGuard529.update(active?(token?token:1):0,SDL_GetTicksNS());
 }
 static bool outside_press529(const Finger &f,const char *key,unsigned frames){
@@ -5098,6 +5220,12 @@ static void record_primary525(const SDL_Event *e){
 extern "C" bool departure_shape571(void);
 extern "C" bool ldn_net_up(void);
 // Resolve the actual user layout before interpreting an off-dialog contact as Back.
+extern "C" uint64_t online_board_epoch715(void);
+static bool online_board_detail715(float x,float y,float w,float h){
+    float gx,gy;
+    village_point512(x,y,w,h,g_render_aspect,&gx,&gy);
+    return gx>=20 && gx<644 && gy>=144 && gy<533;
+}
 static int modalKey571(State &s,float x,float y){
     if(!reveal465 || !g_visible)return -1;
     Finger key{};
@@ -5105,6 +5233,39 @@ static int modalKey571(State &s,float x,float y){
     if(key.ctl<0)return -1;
     uint64_t mask=finger_buttons(key);
     return mask==B(BTN_A)?BTN_A:mask==B(BTN_B)?BTN_B:-1;
+}
+static bool outside_gender701(float x,float y,float w,float h){
+    float gx,gy;
+    village_point512(x,y,w,h,g_render_aspect,&gx,&gy);
+    return !(gx>=8 && gx<=678 && gy>=144 && gy<=569) &&
+           !(gx>=1040 && gx<=1270 && gy>=612 && gy<=704);
+}
+static bool gender_ready701(){
+    return gender701() && !prompt_active529() && !menuptr_choice513() && visible_choice522()<0;
+}
+extern "C" unsigned return_map717(void);
+
+extern "C" unsigned expedition_page703(void);
+extern "C" void expedition_start703(unsigned);
+extern "C" unsigned expedition_finish704(void);
+extern "C" void expedition_end704(unsigned);
+static bool expedition_hit703(float x,float y,float w,float h,bool finish=false){
+    float gx,gy,m[4];menu433_map(24,false,m);
+    gx=(1280*x/w-m[1])/m[0];gy=(720*y/h-m[3])/m[2];
+    if(finish)return gx>=27 && gx<=365 && gy>=166 && gy<=201;
+    return gx>=866 && gx<=1252 && gy>=50 && gy<=548;
+}
+static unsigned reward_tap702(float x,float y,float w,float h){
+    unsigned page=reward_page538();
+    if(!page || !reward_hit538(x,y,w,h) || prompt_window_visible537() ||
+       prompt_active529() || visible_choice522()>=0 || menuptr_choice513() || saving533())return 0;
+    return page;
+}
+static uint64_t confirmation700(){
+    if(menuptr_choice513() || visible_choice522()>=0 || saving533())return 0;
+    uint64_t id=settlement_epoch700();
+    if(id)return id | (1ull<<63);
+    return recruit_result_epoch();
 }
 extern "C" bool touch_event(const SDL_Event *e) {
     record_primary525(e);
@@ -5115,13 +5276,35 @@ extern "C" bool touch_event(const SDL_Event *e) {
     std::lock_guard<std::mutex> l(g_lock);
     State &s = g_s;
     Feedback561 feedback{s,tap_after};
-    volumeReady614.store(false);
+    RewardReceipt receipt;
+    if(reward_receipt_snapshot(&receipt)){
+        if(e->type==SDL_EVENT_FINGER_UP){
+            reward_receipt_snapshot(nullptr);
+            reset_touch_input(s);
+        }
+        return true;
+    }
     outside_update529();
     if(host_input_mouse_free()){
         reset_touch_input(s);
         return false; // Raw finger events continue to overlay_event, without synthetic duplicates.
     }
-    if (touch_loading_active() && !overlay_menu_open() && !prompt_active529()) {
+    // Consume the whole tap even if B closes the map before finger-up.
+    static SDL_FingerID mapFinger744;
+    static bool mapDown744;
+    if(mapDown744 && mapFinger744==e->tfinger.fingerID && e->type!=SDL_EVENT_FINGER_DOWN){
+        if(e->type!=SDL_EVENT_FINGER_MOTION)mapDown744=false;
+        return true;
+    }
+    if(e->type==SDL_EVENT_FINGER_DOWN && !s.edit && !s.typing && !overlay_menu_open() &&
+       !prompt_active529() && return_map717()){
+        mapDown744=true;
+        mapFinger744=e->tfinger.fingerID;
+        host_input_press("B",3);
+        fprintf(stderr, "[return744] map tap B\n");
+        return true;
+    }
+    if (touch_loading_active() && !overlay_menu_open() && !prompt_active529() && !return_map717()) {
         zoneEvent557(s,e);
         return true;
     }
@@ -5163,6 +5346,42 @@ extern "C" bool touch_event(const SDL_Event *e) {
                 if (&g != f && g.kind == F_MENU && g.part) other = true;
             f->part = !other;  // (the menu's mouse: the first finger only)
             if (f->part) to_menu(e);
+            return true;
+        }
+        if(!s.edit && !s.typing && !padHit465(x,y,s.w,s.h) && !prompt_active529() && visible_choice522()<0){
+            unsigned end=expedition_finish704();
+            unsigned page=end?end:expedition_page703();
+            if(page && expedition_hit703(x,y,s.w,s.h,end!=0)){
+                Geo gear=place(s.layout,C_SETTINGS,s.w,s.h);
+                if(hideGear434 || !(g_visible || g_gear_only || hidePlay567) ||
+                   hypotf(x-gear.c.x,y-gear.c.y)>std::max(gear.r,gear.r*.6f+.04f*s.h)){
+                    f->kind=F_QBACK;f->ctl=end?704:703;f->btn=page;return true;
+                }
+            }
+        }
+        // A live reward grid takes precedence over a lingering settlement cursor.
+        if(!s.edit && !s.typing && !reveal465 && !padHit465(x,y,s.w,s.h)){
+            unsigned page=reward_tap702(x,y,s.w,s.h);
+            if(page){
+                Geo gear=place(s.layout,C_SETTINGS,s.w,s.h);
+                bool onGear=!hideGear434 && (g_visible || g_gear_only || hidePlay567) &&
+                    hypotf(x-gear.c.x,y-gear.c.y)<=std::max(gear.r,gear.r*.6f+.04f*s.h);
+                if(!onGear){
+                    f->kind=F_QBACK;f->ctl=36;f->btn=page;return true;
+                }
+            }
+        }
+        uint64_t result = confirmation700();
+        if (result && !s.edit && !s.typing && !menuptr_choice513()) {
+            f->kind = F_CONFIRM700;
+            f->btn = result;
+            // A tap anywhere advances. Preserve the two icon drag handles.
+            if (padHit465(x,y,s.w,s.h)) f->part = 1;
+            else if (!hideGear434 && (g_visible || g_gear_only || hidePlay567)) {
+                Geo gear = place(s.layout,C_SETTINGS,s.w,s.h);
+                if (hypotf(x-gear.c.x,y-gear.c.y) <= std::max(gear.r,gear.r*.6f+.04f*s.h))
+                    f->part = 2;
+            }
             return true;
         }
         // Own special gestures before generic outside/back and virtual buttons.
@@ -5313,10 +5532,7 @@ extern "C" bool touch_event(const SDL_Event *e) {
             if(!padHit465(x,y,s.w,s.h) && advance539()){
                 f->kind=F_QBACK;f->ctl=39;f->slide_buttons=reward_last538();return true;
             }
-            unsigned page=reward_page538();
-            if(page && reward_hit538(x,y,s.w,s.h)){
-                f->kind=F_QBACK;f->ctl=36;f->btn=page;return true;
-            }
+
         }
         if(!s.edit && !s.typing && !reveal465){
             int footer=menu_footer_hit533(x,y,s.w,s.h);
@@ -5368,8 +5584,10 @@ extern "C" bool touch_event(const SDL_Event *e) {
                     f->kind=F_QBACK;f->ctl=31;f->btn=palico_epoch_get527();f->simple_mode=swatch;
                     return true;
                 }
-                if(lr){
+                const auto pane=palico_three_pages711()?palico_paging_pane711(gx,gy):PALICO_PAGING_NONE;
+                if(lr || pane!=PALICO_PAGING_NONE){
                     f->kind=F_QBACK;f->ctl=30;f->btn=lr;f->part=palico_epoch_get527();
+                    f->slide_buttons=pane;
                     f->simple_mode=cell;f->step_at=arrow;return true;
                 }
             }
@@ -5427,6 +5645,11 @@ extern "C" bool touch_event(const SDL_Event *e) {
                 return true;
             }
         }
+        if(!s.edit && !s.typing && gender_ready701() && !padHit465(x,y,s.w,s.h) && outside_gender701(x,y,s.w,s.h)){
+            f->kind=F_APPEAR445;f->part=701;
+            for(auto &g:s.f)if(&g!=f && g.kind!=F_NONE){f->done=true;if(g.kind==F_APPEAR445)g.done=true;}
+            return true;
+        }
         if(!s.edit && !s.typing && !reveal465 && title_screen506()){
             f->kind=F_TAP504;f->ctl=BTN_A;return true;
         }
@@ -5477,6 +5700,12 @@ extern "C" bool touch_event(const SDL_Event *e) {
             for(const Finger &other:s.f)
                 if(&other!=f && other.kind==F_GAME_MENU)f->done=true;
             return true;
+        }
+        if(!usePad465 && !s.edit && !s.typing && !reveal465 && !prompt_window_visible537() &&
+           !menuptr_choice513() && visible_choice522()<0 && online_board_detail715(x,y,s.w,s.h)){
+            if(uint64_t page=online_board_epoch715()){
+                f->kind=F_QBACK;f->ctl=715;f->btn=page;return true;
+            }
         }
         // All known menu targets win over the generic outside-panel handler.
         // Frontend empty space is swallowed as well, since it has no panel frame.
@@ -5830,7 +6059,8 @@ extern "C" bool touch_event(const SDL_Event *e) {
                 f->radial_cx=key.c.x; f->radial_cy=key.c.y;
                 f->radial_w=s.w; f->radial_h=s.h;
                 f->radial_inner=key.r;
-                f->drawn544=s.in_quest ? swipe_drawn601()!=0 : s.drawn==1;
+                f->drawn544 = c == C_SHEATHE && s.in_quest ? weapon_drawn() == 1 :
+                            s.in_quest ? swipe_drawn601() != 0 : s.drawn == 1;
                 if(c==C_SHEATHE){
                     s.pending569=0;
                 }
@@ -5885,7 +6115,7 @@ extern "C" bool touch_event(const SDL_Event *e) {
                 f->part = x<s.w*.5f;
                 f->btn = edge_key(f->part ? config_live_left_edge_button() : config_live_edge_button());
                 f->ctl=(f->part ? config_live_left_edge_button() : config_live_edge_button())-1;
-                if (f->btn || f->ctl==SW_TOGGLE_R566 || f->ctl==SW_TOGGLE_ZL570 || f->ctl==SW_GYRO615 || f->ctl==SW_RAPID_A656 || (f->ctl>=SW_ART1556 && f->ctl<=SW_ART3556)) { f->kind = F_EDGE; return true; }
+                if (swipe_custom(f->ctl) || f->btn || f->ctl==SW_TOGGLE_R566 || f->ctl==SW_TOGGLE_ZL570 || f->ctl==SW_GYRO615 || f->ctl==SW_PAUSE664 || f->ctl==SW_RAPID_A656 || (f->ctl>=SW_ART1556 && f->ctl<=SW_ART3556)) { f->kind = F_EDGE; return true; }
             }
             const int simple_mode = simple_touch_mode(s);
             if (simple_mode >= 0) {
@@ -5900,6 +6130,45 @@ extern "C" bool touch_event(const SDL_Event *e) {
     }
     Finger *f = finger(s, e->tfinger.fingerID);
     if (!f) return true;
+    if(f->kind==F_QBACK && f->ctl==715){
+        if(overlay_menu_open() || s.edit || s.typing || reveal465 || prompt_window_visible537() ||
+           menuptr_choice513() || visible_choice522()>=0 || f->btn!=online_board_epoch715())f->done=true;
+        if(e->type==SDL_EVENT_FINGER_UP && !f->done){
+            int direction=swipe434(x-f->x0,y-f->y0,s.h);
+            if(direction)host_input_press(direction<0?"L":"R",2);
+        }
+        if(e->type!=SDL_EVENT_FINGER_MOTION)*f={};
+        return true;
+    }
+    if(f->kind==F_QBACK && (f->ctl==703 || f->ctl==704)){
+        bool finish=f->ctl==704;
+        if(hypotf(x-f->x0,y-f->y0)>.025f*s.h || overlay_menu_open() || s.edit || s.typing ||
+           prompt_active529() || visible_choice522()>=0 || f->btn!=(finish?expedition_finish704():expedition_page703()))f->done=true;
+        if(e->type==SDL_EVENT_FINGER_UP && !f->done && now-f->t0<450*MS && expedition_hit703(x,y,s.w,s.h,finish)){
+            if(finish)expedition_end704((unsigned)f->btn);
+            else expedition_start703((unsigned)f->btn);
+        }
+        if(e->type!=SDL_EVENT_FINGER_MOTION)*f={};
+        return true;
+    }
+    if (f->kind == F_CONFIRM700) {
+        if (e->type == SDL_EVENT_FINGER_CANCELED || s.typing || s.edit || overlay_menu_open() ||
+            f->btn != confirmation700() || menuptr_choice513()) {
+            *f = {};
+            return true;
+        }
+        if (hypotf(x-f->x0,y-f->y0) > .025f*s.h) f->moved = true;
+        if (f->moved && f->part) {
+            f->kind = F_DOCK597;
+            f->part = f->part == 1;
+        } else {
+            if (e->type == SDL_EVENT_FINGER_UP) {
+                if (!f->moved && now-f->t0 < 450*MS) host_input_press("A",2);
+                *f = {};
+            }
+            return true;
+        }
+    }
     // Capture drags before the normal tap and long-press handlers. Only commit on release.
     if(f->kind==F_DOCK597 || f->kind==F_PAD567 ||
        (f->kind==F_BUTTON && f->ctl==C_SETTINGS && !f->done)){
@@ -5930,19 +6199,35 @@ extern "C" bool touch_event(const SDL_Event *e) {
     }
     if(e->type==SDL_EVENT_FINGER_UP && face561(*f) && !f->radial && long561(*f,event_ns) &&
        !s.menu && !s.edit && !s.typing && !overlay_menu_open() && g_visible &&
-       config_live_touch_button_camera()==TOUCH_DRAG_RADIUS)strong561();
+       config_live_touch_button_camera()==TOUCH_DRAG_RADIUS)rangeFeedback();
     if(f->kind==F_ARC543) {
         f->x=x;f->y=y;
         const bool up=e->type==SDL_EVENT_FINGER_UP;
         if(e->type==SDL_EVENT_FINGER_CANCELED) { *f={}; return true; }
+        if (f->customSlot) {
+            if (arcEnabled543(s) && arcAt543(s.layout,s.w,s.h,x,y))
+                trackGesture(s,*f,x,y,up,now);
+            else f->customSlot=0, f->done=true;
+            if (up) *f={};
+            return true;
+        }
         if(!arcEnabled543(s)) f->done=true; // Keep consuming until UP even across a state change.
         if(f->arcDirection569 && !arcAt543(s.layout,s.w,s.h,x,y))f->done=true;
         // Track the furthest point so the threshold measures reversal, not total travel.
         if(f->arcDirection569*(x-f->x0)>0){f->x0=x;f->y0=y;}
         float dx=x-f->x0,dy=y-f->y0;
         if(!f->done && arcStep544(dx,dy,s.h)) {
-            const int action=config_live_gesture556(dx>0?9:8);
+            const int action=currentBinding(dx>0?9:8);
+            if (swipe_custom(action)) {
+                beginGesture(s,*f,dx>0?9:8,action,x,y,up,now);
+                s.arcStart543=now;
+                s.arcDir543=dx>0?1:-1;
+                arcFeedback680();
+                if (up) *f={};
+                return true;
+            }
             if(action==SW_RAPID_A656){
+                arcFeedback680();
                 f->done=true;f->rapidSlot656=dx>0?10:9;
                 if(up)*f={};return true;
             }
@@ -5964,7 +6249,7 @@ extern "C" bool touch_event(const SDL_Event *e) {
             }
             if((action==SW_STICK_XA581 && slash581(s,dx>0?1:-1,now,true)) ||
                toggle570(s,action) || keys || gestureArt556(s,action,false,0,true)){
-                strong561();s.arcStart543=now; s.arcDir543=dx>0?1:-1;
+                arcFeedback680();s.arcStart543=now; s.arcDir543=dx>0?1:-1;
             }
         }
         if(up) *f={};
@@ -5975,19 +6260,42 @@ extern "C" bool touch_event(const SDL_Event *e) {
            s.typing || s.wheel_open || !g_visible || config_live_touch_button_camera()!=TOUCH_DRAG_RADIUS) {
             *f={}; recompute_held(s); return true;
         }
-        // Use the last tracked motion for direction if the lift jumps out of the ring.
+        if(f->ctl!=C_SHEATHE && s.in_quest && f->radial_stage<2 && !f->customSlot && !f->holdX617.phase)
+            f->drawn544=swipe_drawn601()!=0;
+        const bool longY = s.in_quest && f->ctl == C_SHEATHE &&
+                           (f->radial_stage ? f->longYBeforeSwipe761 : longAttack558(*f, event_ns));
+        const bool longYOuter = longY &&
+            valorTrigger716(immediateYValorBinding762(radialBinding723(radialBase723(*f) + 1)));
+        const bool immediateOuter = longYOuter || outerImmediate723(*f);
+        // Use the last tracked motion for guarded outer bindings.
         float ex604=e->tfinger.x*f->radial_w,ey604=e->tfinger.y*f->radial_h;
-        if(e->type!=SDL_EVENT_FINGER_UP || f->radial_stage==2 ||
+        if(e->type!=SDL_EVENT_FINGER_UP || f->radial_stage==2 || immediateOuter ||
            hypotf(ex604-f->radial_cx,ey604-f->radial_cy)<f->radial_outer){
             f->x=ex604;f->y=ey604;
         }else fprintf(stderr,"[Xth] swipe604 lift outside ignored stage=%d\n",f->radial_stage);
         const float d=hypotf(f->x-f->radial_cx,f->y-f->radial_cy);
         if(hypotf(f->x-f->x0,f->y-f->y0)>.003f*f->radial_h) f->moved=true;
+        if(s.in_quest && f->radial_stage && f->customSlot && f->ctl!=C_SHEATHE &&
+           !valorTrigger716(f->customAction) && !preTrigger719(f->customAction) && f->drawn544 && !swipe_drawn601() &&
+           (swipe_operation(f->customAction)==OP_UP || s.outputs[f->customSlot-1].pending)){
+            s.outputs[f->customSlot-1]={};
+            f->customSlot=0;
+            f->drawn544=false;
+        }
+        if (f->customSlot && swipe_operation(f->customAction)!=OP_UP &&
+            swipe_operation(f->customAction)!=OP_HOLD_RELEASE) {
+            bool lift=e->type==SDL_EVENT_FINGER_UP;
+            trackGesture(s,*f,f->x,f->y,lift,now);
+            if (lift) *f={};
+            recompute_held(s);
+            return true;
+        }
         if(f->moved) {
             int stage=range_stage(f->radial_stage,d,f->radial_inner,f->radial_outer);
             if(f->radial_stage!=2){
                 bool up=e->type==SDL_EVENT_FINGER_UP;
-                bool outer=f->outer604.accept(d,f->radial_outer,f->radial_h,event_ns,up);
+                bool outer=immediateOuter ? d>=f->radial_outer :
+                    f->outer604.accept(d,f->radial_outer,f->radial_h,event_ns,up);
                 if(stage==2 && !outer){
                     if(up)fprintf(stderr,"[Xth] swipe604 ignored UP outside d=%.1f outer=%.1f\n",d,f->radial_outer);
                     stage=up ? f->radial_stage : 1;
@@ -5996,16 +6304,24 @@ extern "C" bool touch_event(const SDL_Event *e) {
             const int crossed=radial_edge_side(stage,x,y,s.w,s.h);
             if(crossed>=0) s.edge_until[crossed]=0;
             if(stage!=f->radial_stage) {
-                if(s.in_quest && !f->holdX617.phase)f->drawn544=swipe_drawn601()!=0;
+                if (stage && !f->radial_stage && f->ctl == C_SHEATHE)
+                    f->longYBeforeSwipe761 = longAttack558(*f, event_ns);
+                if(f->ctl!=C_SHEATHE && s.in_quest && !f->holdX617.phase)f->drawn544=swipe_drawn601()!=0;
                 const int innerY574=f->ctl==C_SHEATHE ? config_live_gesture556(10) : -1;
                 const bool keepY574=stage==1 && s.in_quest && f->drawn544 &&
                     preY579(innerY574);
-                if(!keepY574 && f->ctl==C_SHEATHE && f->radial_stage==0 && f->radial_sent && longAttack558(*f,event_ns)){
+                const int sourceBase=f->drawn544?10:12;
+                const int nextY=f->ctl==C_SHEATHE ? config_live_gesture556(sourceBase+(stage==2)) : -1;
+                const bool holdY=swipe_custom(nextY) && swipe_operation(nextY)==OP_HOLD_RELEASE;
+                if(!keepY574 && !holdY && f->ctl==C_SHEATHE && f->radial_stage==0 && f->radial_sent && longAttack558(*f,event_ns)){
                     s.quick_rearm_mask|=B(BTN_Y);
                     s.quick_rearm_update=combowin_input_updates();
                 }
                 f->holdInner558=stage==1 && f->ctl!=C_SHEATHE && !f->radial_stage && longAttack558(*f,event_ns);
                 if(stage==2 && f->radial_stage==1)f->artSent544=false;
+                if(f->customSlot && valorTrigger716(f->customAction))
+                    s.outputs[f->customSlot-1]={};
+                f->customSlot=0;
                 f->radial_stage=stage;
                 
                 if(f->ctl==C_SHEATHE)
@@ -6024,10 +6340,29 @@ extern "C" bool touch_event(const SDL_Event *e) {
                 f->radial_sent=0;
             }
         }
+        int radialAction = f->radial_stage ? radialChoice556(*f) : SW_OFF556;
+        if (longY) radialAction = immediateYValorBinding762(radialAction);
+        const bool immediateValor = !f->customSlot && swipe_custom(radialAction) &&
+                                    longYValor761(s, *f, radialAction);
+        if (f->radial_stage == 1 && (longYOuter || (!immediateValor && reserveOuter723(*f))) &&
+            e->type != SDL_EVENT_FINGER_UP) {
+            recompute_held(s);
+            return true;
+        }
+        if (f->radial_stage && (f->customSlot || swipe_custom(radialAction))) {
+            bool lift=e->type==SDL_EVENT_FINGER_UP;
+            if (f->customSlot) trackGesture(s,*f,f->x,f->y,lift,now);
+            else {
+                beginGesture(s,*f,radialBase723(*f)+(f->radial_stage==2),radialAction,f->x,f->y,lift,now,immediateValor);
+            }
+            if (lift) { rangeFeedback(); *f={}; }
+            recompute_held(s);
+            return true;
+        }
         if(e->type==SDL_EVENT_FINGER_UP) {
             // A second finger can enter Valor after the attack went down.
-            if(f->radial_stage && s.in_quest)f->drawn544=swipe_drawn601()!=0;
-            if(f->radial_stage==1 || long561(*f,event_ns))strong561();
+            if(f->ctl!=C_SHEATHE && f->radial_stage && s.in_quest)f->drawn544=swipe_drawn601()!=0;
+            if(f->radial_stage==1 || long561(*f,event_ns))rangeFeedback();
             uint64_t mask=radial_input(s,*f,now,true);
             uint64_t elapsed=now-f->radial_sent;
             if(mask && elapsed<MIN_PRESS) {
@@ -6053,11 +6388,19 @@ extern "C" bool touch_event(const SDL_Event *e) {
             *f = {};
             return true;
         }
+        if (swipe_custom(f->ctl)) {
+            if (f->customSlot) trackGesture(s,*f,x,y,up,now);
+            else if (edge_step(f->part ? x-f->x0 : f->x0-x,fabsf(y-f->y0),s.h))
+                beginGesture(s,*f,14+f->part,f->ctl,x,y,up,now);
+            if (up) *f={};
+            return true;
+        }
         if (!f->done && edge_step(f->part ? x-f->x0 : f->x0-x,fabsf(y-f->y0),s.h)) {
             edge_motion(*f,x,y,s.h,now);
             if(f->ctl==SW_RAPID_A656){if(up)*f={};return true;}
             if(f->ctl==SW_GYRO615){toggle_gyro615(s);tap_due(gesture_key(F_EDGE,0));if(up)*f={};return true;}
             if(toggle570(s,f->ctl)){
+                if(f->ctl!=SW_PAUSE664)
                 tap_due(f->ctl==SW_TOGGLE_R566?B(BTN_R):B(BTN_ZL));
                 if(up)*f={};
                 return true;
@@ -6247,6 +6590,11 @@ extern "C" bool touch_event(const SDL_Event *e) {
            (!host_input_menu_point(e->tfinger.x,e->tfinger.y,&gx,&gy) || !presetPane463(gx,gy)))
             outside_press529(*f,"B",2);
     }
+    if(f->kind==F_APPEAR445 && f->part==701){
+        if(hypotf(x-f->x0,y-f->y0)>.025f*s.h || !gender_ready701() || s.edit || s.typing || overlay_menu_open())f->done=true;
+        if(e->type==SDL_EVENT_FINGER_UP && !f->done && !f->btn && now-f->t0<450*MS &&
+           outside_gender701(x,y,s.w,s.h))outside_press529(*f,"B",2);
+    }
     if(f->kind==F_APPEAR445){appearance445_event(s,*f,e,x,y);return true;}
     if(f->kind==F_EQUIP434){
         equipmentEvent434(*f,e,x,y,s.w,s.h);
@@ -6402,7 +6750,8 @@ extern "C" bool touch_event(const SDL_Event *e) {
             if(hypotf(x-f->x0,y-f->y0)>.025f*s.h)f->moved=true;
             if(e->type==SDL_EVENT_FINGER_UP && !f->moved && !s.edit && !s.typing &&
                !overlay_menu_open() && !reveal465 && !prompt_active529() && visible_choice522()<0){
-                if(f->ctl==36 && reward_hit538(x,y,s.w,s.h))reward_start538(f->btn);
+                if(f->ctl==36 && now-f->t0<450*MS && f->btn==reward_tap702(x,y,s.w,s.h))
+                    reward_start538((unsigned)f->btn);
                 if((f->ctl==37 && connection538() && connection_out538(x,y,s.w,s.h)) ||
                    (f->ctl==40 && hunter540() && hunter_out540(x,y,s.w,s.h))){
                     bool sent=outside_press529(*f,"B",6);
@@ -6465,6 +6814,18 @@ extern "C" bool touch_event(const SDL_Event *e) {
             float gx,gy;
             bool valid=!overlay_menu_open() && !s.edit && !s.typing && palico_active527() &&
                 host_input_menu_point(e->tfinger.x,e->tfinger.y,&gx,&gy);
+            if(f->ctl==30 && f->slide_buttons!=PALICO_PAGING_NONE &&
+               e->type==SDL_EVENT_FINGER_UP && (unsigned)f->part==palico_epoch_get527() &&
+               !overlay_menu_open() && !s.edit && !s.typing){
+                int direction=swipe434(x-f->x0,y-f->y0,s.h);
+                if(direction){
+                    const auto pane=static_cast<PalicoPagingPane>(f->slide_buttons);
+                    if(palico_three_pages711())
+                        host_input_press(palico_paging_key711(pane,direction),pane==PALICO_PAGING_SUBPAGE?3:2);
+                    f->kind=F_NONE;
+                    return true;
+                }
+            }
             if(f->ctl==30 && e->type==SDL_EVENT_FINGER_UP && valid &&
                (unsigned)f->part==palico_epoch_get527()){
                 int cell=-1,arrow=0;uint32_t lr=palico_hit527(gx,gy,&cell,&arrow);
@@ -7076,14 +7437,18 @@ extern "C" bool touch_event(const SDL_Event *e) {
     }
     // the settings button: a tap opens the port's menu (a long press opened the editor: touch_input)
     if (f->kind == F_BUTTON && f->ctl == C_SETTINGS && !f->done && e->type == SDL_EVENT_FINGER_UP) overlay_toggle_settings();
-    if (s.menu) s.tap_ns = 0;  // (in the game's menus L turns pages: no double tap there)
+    if (s.menu || s.edit || s.typing || overlay_menu_open()) s.tap_ns = 0;  // (in the game's menus L turns pages: no double tap there)
     else if(f->kind==F_CAMERA && tap && !f->done && !s.edit && !s.typing && s.in_quest &&
             !overlay_menu_open() && s.w>0 && s.h>0 && config_point611() && scope611(weapon_hunter())){
         point611_add(weapon_hunter(),x/s.w,y/s.h);s.tap_ns=0;s.cam_ns=now;
     }
     else if (f->kind == F_CAMERA && tap && !f->done && !scope611(weapon_hunter()) &&
              !weapon_aiming(weapon_hunter())) {
-        pulse(s,B(BTN_L),MIN_PRESS);s.tap_ns=0;
+        const int mode = config_camera_tap_l();
+        if (mode == 1 || (mode == 2 && s.tap_ns && now - s.tap_ns <= 300 * MS)) {
+            pulse(s, B(BTN_L), MIN_PRESS);
+            s.tap_ns = 0;
+        } else s.tap_ns = mode == 2 ? now : 0;
     }
     f->kind = F_NONE;
     recompute_held(s);
@@ -7248,6 +7613,8 @@ extern "C" uint64_t touch_input(bool pad_connected, bool typing, uint64_t *butto
     outside_update529();
     if ((touch_loading_active() && !prompt_active529()) || host_input_mouse_free()) {
         s.rapidA656={};
+        for (auto &out : s.outputs) out = GestureOutput{};
+        for (auto &window : s.preInput) window = {};
         for(auto &v:volumeEvent614)v.store(0);
         const bool restoreR566=s.toggleR566 && s.in_quest && !host_input_mouse_free() && !typing;
         const bool restoreZL570=s.toggleZL570 && s.in_quest && !host_input_mouse_free() && !typing;
@@ -7277,10 +7644,12 @@ extern "C" uint64_t touch_input(bool pad_connected, bool typing, uint64_t *butto
     int level615=!menu && !typing && !s.edit && quest ? weapon_charge615():0;
     if(chargeOwner615!=hunter){chargeOwner615=hunter;chargeMask615=0;}
     if(!level615)chargeMask615=0;
-    if(level615>0 && !(chargeMask615&(1u<<level615))){tap_after.strong=true;chargeMask615|=1u<<level615;}
+    if(level615>0 && !(chargeMask615&(1u<<level615))){if(config_live_weapon_extra_vibration())tap_after.strong=HAPTIC_WEAPON_STAGE;chargeMask615|=1u<<level615;}
+    if (int effect=weapon_feedback672(!menu && !typing && !s.edit && quest)) tap_after.strong=effect;
     s.detected_weapon = weapon;
     s.in_quest = quest;
     s.readyArts553 = 0;
+    s.gestureDrawn760 = quest && hunter && swipe_drawn601();
     if (quest && hunter && weapon != 15 && !s.edit)
         for (int slot=0; slot<3; ++slot)
             if (weapon_art_ready545(slot)) s.readyArts553 |= 1u << slot;
@@ -7343,10 +7712,16 @@ extern "C" uint64_t touch_input(bool pad_connected, bool typing, uint64_t *butto
     bool screen = s.touched;  // (a desktop: Auto shows them once a finger has touched the screen)
 #endif
     // User-owned toggle: page changes, typing and the editor never reset it.
-    bool minimal504=!menuptr_world614() && !s.edit && !reveal465 && (hubDetail571() || hunter540() || town_hidden520() || results538() || connection538() || prompt_window_visible537() || saving533() || prompt_active529() || ((hub_hidden514() || title_screen506() || town_touch504()) || menuptr_list518()!=0 || menuptr_dialogue518()));
+    const bool worldMap = menuptr_world614();
+    static bool worldMapWasOpen;
+    static bool worldMapOpenedHidden;
+    if (worldMap && !worldMapWasOpen) worldMapOpenedHidden = !g_visible.load();
+    worldMapWasOpen = worldMap;
+    bool minimal504=!worldMap && !s.edit && !reveal465 && (hubDetail571() || hunter540() || town_hidden520() || results538() || connection538() || prompt_window_visible537() || saving533() || prompt_active529() || ((hub_hidden514() || title_screen506() || town_touch504()) || menuptr_list518()!=0 || menuptr_dialogue518()));
     if(!touch_show_setting(TB_PAD_ICON)){hidePlay567=false;reveal465.store(false);}
     const bool suppress567=!s.edit && (language567_active() || options567_active() || (hidePlay567 && !reveal465));
     bool visible = !suppress567 && !minimal504 && (s.edit || (!typing && (reveal465 || mode == TOUCH_ON || (mode == TOUCH_AUTO && !pad_connected && screen))));
+    if (worldMap && worldMapOpenedHidden && !s.edit && !reveal465) visible = false;
     s.auto_wait = !s.edit && !typing && mode == TOUCH_AUTO && !pad_connected && !screen;
     padHud588.store(keepHud588(pad_connected,mode,visible,hud_touch_active(s),menu));
     bool was_visible = g_visible.exchange(visible);
@@ -7474,6 +7849,8 @@ extern "C" uint64_t touch_input(bool pad_connected, bool typing, uint64_t *butto
     // (while a menu is open the fingers are its mouse: nothing of theirs reaches the game or the menu's controller)
     if (menu) {
         s.rapidA656={};
+        for (auto &out : s.outputs) out = GestureOutput{};
+        for (auto &window : s.preInput) window = {};
         s.aim_slide_speed = 0;
         for (Finger &f : s.f) if (f.kind == F_STICK || f.kind == F_RSTICK || f.kind == F_RSTICK_R) f.kind = F_NONE;
         s.stick_on = false, s.run = false;
@@ -7659,7 +8036,9 @@ extern "C" uint64_t touch_input(bool pad_connected, bool typing, uint64_t *butto
         touch_b |= edge;
     }
     bool rapidHeld656=false;
-    const bool volumeOK614=!menu && !typing && !s.edit && !s.wheel_open;
+    RewardReceipt receipt;
+    const bool receiptOpen=reward_receipt_snapshot(&receipt)!=0;
+    const bool volumeOK614=!menu && !typing && !s.edit && !s.wheel_open && !receiptOpen;
     volumeReady614.store(volumeOK614);
     static uint64_t volumeUntil614[2];
     static int volumeAction614[2]={-1,-1};
@@ -7667,7 +8046,23 @@ extern "C" uint64_t touch_input(bool pad_connected, bool typing, uint64_t *butto
         unsigned event=volumeEvent614[i].fetch_and(~2u);
         int action=int(event>>2);
         if(!volumeOK614 || action!=config_volume614(i)){
-            volumeEvent614[i].store(0);volumeUntil614[i]=0;volumeAction614[i]=-1;continue;
+            if (!volumeOK614 || event) {
+                unsigned expected=event & ~2u;
+                volumeEvent614[i].compare_exchange_strong(expected,0u);
+            }
+            volumeUntil614[i]=0;
+            volumeAction614[i]=-1;
+            continue;
+        }
+        if (swipe_custom(action)) {
+            auto &out=s.outputs[16+i];
+            bool down=event&1u;
+            bool start=event&2u;
+            const int operation=swipe_operation(action);
+            if ((operation==OP_UP || operation==OP_HOLD_RELEASE) ? (!down && (start || out.pressed)) : start)
+                startOutput(out,action,i ? -1.f : 1.f,0,now);
+            out.pressed=down;
+            continue;
         }
         if(event&2u){
             volumeAction614[i]=action;volumeUntil614[i]=now+MIN_PRESS;
@@ -7691,6 +8086,10 @@ extern "C" uint64_t touch_input(bool pad_connected, bool typing, uint64_t *butto
     if(s.rapidA656.update(rapidHeld656 && rapidOK656,now)){
         *buttons|=B(BTN_A);touch_b|=B(BTN_A);
     }
+    bool neutralPre716=false;
+    uint64_t mapped=sampleGestures(s,now,rapidOK656 && !receiptOpen && !overlay_menu_open(),lx,ly,neutralPre716);
+    *buttons |= mapped;
+    touch_b |= mapped;
     int cannonDirection479=0;
     for(auto &f:s.f)if(f.kind==F_QBACK && f.ctl==15 && f.part==25 && f.btn==2){
         if(menu || typing || s.edit || quest428_mode()!=25){f.done=true;f.simple_mode=0;}
@@ -7813,7 +8212,7 @@ extern "C" uint64_t touch_input(bool pad_connected, bool typing, uint64_t *butto
         if (s.run) touch_b |= B(BTN_R), *buttons |= B(BTN_R);
     }
     movementAxes557(s,lx,ly);
-    for(Pulse &p:s.pulse)if(!p.local606 && directionAxis580(p) && (p.slash579||p.lx561||p.ly561) && p.until>now && now>=p.from && !(p.buttons&blocked)){
+    for(Pulse &p:s.pulse)if(!neutralPre716 && !p.local606 && directionAxis580(p) && (p.slash579||p.lx561||p.ly561) && p.until>now && now>=p.from && !(p.buttons&blocked)){
         if(p.seq604.phase!=Sequence604::Off){
             if(p.seq604.phase!=Sequence604::Stick)continue;
             if(!s.in_quest || !swipe_drawn601() || (*buttons & (B(BTN_X)|B(BTN_A))) ||
@@ -7846,7 +8245,9 @@ extern "C" void touch_art_axes(int *rx, int *ry) {
     if (ry) *ry = g_s.art_ry;
 }
 extern "C" bool touch_drawn(void) {
-    if (touch_loading_active()) return false;
+    // Save confirmations use the loading backdrop. Match the input and draw gates.
+    if (return_map717()) return true;
+    if (touch_loading_active()) return prompt_active529();
     MenuGeom pause;
     return padHud588.load() || hidden465() || g_visible || g_touch_bar || g_gear_only || menuptr_mix_pause_region(&pause);
 }
@@ -8222,10 +8623,11 @@ extern "C" bool scope611(uint32_t h){
     return start && now>=start && now-start>=250*MS && h && h==weapon_hunter() &&
         weapon_drawn()==1 && weapon_ranged(h) && hbg_scope_held602();
 }
-static void gyro_update611(uint32_t h,uint64_t now,bool active){
+extern "C" void normal_gyro_add(uint32_t h, float yaw, float pitch);
+static void gyro_update611(uint32_t h,uint64_t now,int mode){
     static SDL_Sensor *sensor=nullptr;
     static uint64_t last=0,retry=0;
-    if(!active){
+    if(!mode){
         if(sensor){SDL_CloseSensor(sensor);sensor=nullptr;}
         last=0;return;
     }
@@ -8251,10 +8653,11 @@ static void gyro_update611(uint32_t h,uint64_t now,bool active){
         yaw=-v[0];pitch=v[1];
     }
     if(rot==SDL_ORIENTATION_LANDSCAPE_FLIPPED){yaw=-yaw;pitch=-pitch;}
-    if(rate611(&yaw,&pitch,dt,config_gain611())){
-        if(config_reverse613())yaw=-yaw;
-        if(config_reverse_y614())pitch=-pitch;
-        gyro611_add(h,yaw,pitch);
+    if(rate611(&yaw,&pitch,dt,mode == 1 ? config_gain611() : config_normal_gyro_gain())){
+        if(mode == 1 ? config_reverse613() : config_normal_gyro_x())yaw=-yaw;
+        if(mode == 1 ? config_reverse_y614() : config_normal_gyro_y())pitch=-pitch;
+        if(mode == 1) gyro611_add(h,yaw,pitch);
+        else normal_gyro_add(h,yaw,pitch);
     }
 }
 extern "C" uint64_t touch_lock_buttons(uint64_t buttons, bool cam_input) {
@@ -8275,11 +8678,13 @@ extern "C" uint64_t touch_lock_buttons(uint64_t buttons, bool cam_input) {
     if(!down611 || hunter!=owner611)scopeStart611.store(0);
     owner611=hunter;
     if(down611 && !scopeStart611.load())scopeStart611.store(now);
-    gyro_update611(hunter,now,config_gyro611() && scope611(hunter));
+    bool aiming = scope611(hunter) || weapon_aiming(hunter);
+    bool normal = hunter && s.in_quest && !aiming && !s.menu && !s.typing && !s.edit && !overlay_menu_open();
+    gyro_update611(hunter, now, config_gyro611() && scope611(hunter) ? 1 : normal && config_normal_gyro() ? 2 : 0);
     bool hunt = mousecam_active() || g_ranged.load() || weapon_ranged(hunter) || weapon_aiming(hunter);
     if (hunt) s.hunt_ns = now;
     s.lock = config_live_lock_on() && mousecam_target_locked530();
-    if (s.lock && !config_live_persistent_lock_on() && now - s.hunt_ns > 10000 * MS) {
+    if (s.lock && now - s.hunt_ns > 10000 * MS) {
         s.lock = false;
         fprintf(stderr, "[touch] lock-on off (no hunt camera)\n");
     }
@@ -8307,7 +8712,9 @@ extern "C" bool touch_lock_on(void) { return g_lock_shots.load(); }
 
 // The app goes to the background (Android): every finger is gone (their ups will not come)
 static void reset_touch_input(State &s) {
+    for (auto &window : s.preInput) window = {};
     s.rapidA656={};
+    for (auto &out : s.outputs) out = GestureOutput{};
     for(auto &v:volumeEvent614)v.store(0);
     volumeReady614.store(false);
     scopeStart611.store(0);scopeHeld602.store(false);
@@ -8803,7 +9210,8 @@ ImTextureData *icon_texture(const char *hash) {
     }
     return entry->registered ? &entry->texture : nullptr;
 }
-bool custom_icon(ImDrawList *dl, const IconChoice &choice, ImVec2 c, float r, ImU32 col, float a) {
+bool custom_icon(ImDrawList *dl, const IconChoice &choice, ImVec2 c, float r, ImU32 col, float a,
+                 ImU32 imageTint = IM_COL32_WHITE) {
     if (choice.choice > 0 && choice.choice <= BUILTIN_ICON_COUNT) {
         icon(dl, BUILTIN_ICONS[choice.choice - 1].icon, c, r, col, fade(DEEP, a));
         return true;
@@ -8814,7 +9222,7 @@ bool custom_icon(ImDrawList *dl, const IconChoice &choice, ImVec2 c, float r, Im
     float scale = r * 2.0f / std::max(tex->Width, tex->Height);
     ImVec2 half(tex->Width * scale * .5f, tex->Height * scale * .5f);
     dl->AddImage(tex->GetTexRef(), ImVec2(c.x-half.x, c.y-half.y), ImVec2(c.x+half.x, c.y+half.y),
-                 ImVec2(0, 0), ImVec2(1, 1), fade(IM_COL32_WHITE, a));
+                 ImVec2(0, 0), ImVec2(1, 1), fade(imageTint, a));
     return true;
 }
 
@@ -8827,13 +9235,21 @@ static void draw_range598(ImDrawList *dl,const Layout &layout,ImVec2 center,floa
 // a disc: a soft shadow, the bronze ring with a gold rule and four studs, the dark face; pressed, it lights up
 // Only include the slots visible on this control in its cached mesh.
 static unsigned artBits553(const State &s, int i) {
-    if (s.edit || s.menu || !s.in_quest || s.detected_weapon==15) return 0;
-    return s.readyArts553 & (i==C_LIGHT ? 1u : i==C_HEAVY ? 6u : 0u);
+    if (s.edit || s.menu || s.typing || !s.in_quest || s.detected_weapon == 15 ||
+        config_live_touch_button_camera() != TOUCH_DRAG_RADIUS) return 0;
+    if (!s.readyArts553 || (i != C_HEAVY && i != C_LIGHT && i != C_SHEATHE)) return 0;
+    const int base = radialBase723(i, i == C_SHEATHE ? s.drawn == 1 : s.gestureDrawn760);
+    unsigned readyRegions = 0;
+    for (unsigned region = 0; region < 2; ++region) {
+        const unsigned art = static_cast<unsigned>(swipe_key(radialBinding723(base + region)) - SW_ART1556);
+        if (art < 3 && (s.readyArts553 & (1u << art))) readyRegions |= 1u << region;
+    }
+    return readyRegions;
 }
 static const ImU32 ART_RED553 = IM_COL32(255, 54, 54, 255);
-static ImU32 artRing553(unsigned bits) { return bits & 5u ? ART_RED553 : GOLD; }
+static ImU32 artRing553(unsigned bits) { return bits & 2u ? ART_RED553 : GOLD; }
 static ImU32 artCenter553(unsigned bits, bool pressed) {
-    return bits & 2u ? ART_RED553 : (pressed ? GLOW : INK);
+    return bits & 1u ? ART_RED553 : (pressed ? GLOW : INK);
 }
 void disc(ImDrawList *dl, ImVec2 c, float r, bool pressed, float a, ImU32 ring=GOLD) {
     dl->AddCircleFilled(ImVec2(c.x, c.y + r * .07f), r * 1.05f, fade(IM_COL32(0, 0, 0, 120), a), 40);
@@ -9194,7 +9610,12 @@ void control(ImDrawList *dl, ImFont *font, const Layout &l, int i, float w, floa
         bool available = l.icons[i].choice > 0 || icon_texture(l.icons[i].hash);
         if (available) {
             float r = mask ? g.r * .95f : g.r;
-            if (l.icons[i].choice == -1 && custom_icon(dl, l.icons[i], g.c, r, IM_COL32_WHITE, a)) return;
+            if (l.icons[i].choice == -1 &&
+                custom_icon(dl, l.icons[i], g.c, r, IM_COL32_WHITE, a,
+                            arts553 & 1u ? ART_RED553 : IM_COL32_WHITE)) {
+                if (arts553 & 2u) dl->AddCircle(g.c, r * .91f, fade(ART_RED553, a), 40, r * .06f);
+                return;
+            }
             disc(dl, g.c, r, mask != 0, a, artRing553(arts553));
             custom_icon(dl, l.icons[i], g.c, r, fade(artCenter553(arts553,mask!=0), a), a);
             if (is_combo(i)) {
@@ -9252,7 +9673,7 @@ void control(ImDrawList *dl, ImFont *font, const Layout &l, int i, float w, floa
     char letter[8];
     snprintf(letter, sizeof letter, "%s", DEFS[i].letter);
     if (is_ranged(i)) ranged_face(i, ranged_layout_profile(control_profile(s)), s.edit ? 1 : s.drawn, &ic, letter, sizeof letter);
-    icon(dl, ic, g.c, i == C_RFIRE ? r * .94f : r, fade(mask ? GLOW : scope_r ? GOLD : INK, a), fade(DEEP, a));
+    icon(dl, ic, g.c, i == C_RFIRE ? r * .94f : r, fade(scope_r && !mask ? GOLD : artCenter553(arts553, mask != 0), a), fade(DEEP, a));
     float br = std::max(r * (i == C_RFIRE ? .22f : .3f), .021f * h);  // (the large one's as large as the others')
     badge(dl, font, ImVec2(g.c.x + r * .7f, g.c.y + r * .7f), br, letter, a);
 }
@@ -9698,13 +10119,56 @@ static void poll_touch_layout_picker(void) {
     SDL_strlcpy(g_s.screen_error, message, sizeof g_s.screen_error);
 }
 
+static bool draw_reward_receipt(float w,float h){
+    RewardReceipt receipt;
+    if(!reward_receipt_snapshot(&receipt))return false;
+    auto *dl=ImGui::GetForegroundDrawList();
+    auto *font=g_hud_font?g_hud_font:ImGui::GetFont();
+    int columns=std::min(5,std::max(1,((int)receipt.count+13)/14));
+    int rows=((int)receipt.count+columns-1)/columns;
+    float text=h*.039f,pad=h*.032f,line=h*.055f;
+    float width=std::min(w*.92f,std::max(h*.55f,columns*h*.58f));
+    float height=line*(rows+2)+pad*2;
+    ImVec2 a{(w-width)*.5f,(h-height)*.5f},b{a.x+width,a.y+height};
+    dl->AddRectFilled({0,0},{w,h},IM_COL32(0,0,0,95));
+    dl->AddRectFilled(a,b,IM_COL32(35,27,22,248),pad*.6f);
+    dl->AddRect(a,b,IM_COL32(189,151,91,255),pad*.6f);
+    dl->AddText(font,text,{a.x+pad,a.y+pad},IM_COL32(255,219,153,255),"领取内容");
+    float cell=(width-2*pad)/columns;
+    for(unsigned i=0;i<receipt.count;++i){
+        const auto &item=receipt.items[i];
+        const char *name=item.id==REWARD_RECEIPT_TALISMAN?"护石":reward_item_name(item.id);
+        char label[160];
+        if(name)snprintf(label,sizeof label,"%s X%u",name,item.quantity);
+        else snprintf(label,sizeof label,"道具 #%u X%u",item.id,item.quantity);
+        float x=a.x+pad+cell*(i/rows),y=a.y+pad+line*(1+i%rows);
+        float label_width=font->CalcTextSizeA(text,FLT_MAX,0,label).x;
+        float size=text*std::min(1.f,(cell-pad*.35f)/std::max(1.f,label_width));
+        dl->AddText(font,size,{x,y},IM_COL32(255,247,229,255),label);
+    }
+    dl->AddText(font,text*.82f,{a.x+pad,b.y-pad-line*.65f},IM_COL32(209,189,161,255),
+        "点击任意位置关闭");
+    return true;
+}
+
 extern "C" void touch_draw(float w, float h) {
     poll_touch_layout_picker();
     icon_textures_frame();
+    if(draw_reward_receipt(w,h))return;
+    if(return_map717() && !overlay_menu_open() && !host_input_mouse_free()){
+        auto *dl=ImGui::GetForegroundDrawList();
+        auto *font=g_hud_font?g_hud_font:ImGui::GetFont();
+        const char *hint="猛喵队 · 点击任意位置按 B";
+        float size=h*.034f,width=font->CalcTextSizeA(size,FLT_MAX,0,hint).x;
+        dl->AddRectFilled({(w-width)*.5f-h*.026f,h*.87f},{(w+width)*.5f+h*.026f,h*.94f},
+                          IM_COL32(28,19,11,220),h*.022f);
+        dl->AddText(font,size,{(w-width)*.5f,h*.888f},IM_COL32(255,242,202,255),hint);
+    }
     if (overlay_menu_open() || host_input_mouse_free() || (touch_loading_active() && !prompt_active529())) return;
     MenuGeom pause;
     bool pausing = menuptr_mix_pause_region(&pause);
-    if (!hidden465() && !g_visible && !g_touch_bar && !g_gear_only && !pausing && !hud_touch_active(g_s)) return;
+    const bool savePrompt = save_shape542() || (touch_loading_active() && prompt_active529());
+    if (!savePrompt && !hidden465() && !g_visible && !g_touch_bar && !g_gear_only && !pausing && !hud_touch_active(g_s)) return;
     State s;
     {
         std::lock_guard<std::mutex> l(g_lock);
@@ -9737,18 +10201,18 @@ extern "C" void touch_draw(float w, float h) {
     }
     static uint64_t padSince554;
     if(language567_active() || options567_active())return;
-    const bool padPage554=!s.typing && (hidden465() || reveal465 || !g_visible);
+    const bool padPage554=!s.typing && (savePrompt || hidden465() || reveal465 || !g_visible);
     const bool play567=!s.typing && (!hidden465() || (s.in_quest && padTap554.load() && !prompt_active529()));
     static uint64_t gearSince562,gearPrev562;
     bool showGear562=!s.typing && !hideGear434 && (g_visible || g_gear_only) && (play567 || !padPage554 || reveal465);
     gearSlide562.store(gearStep562(gearSlide562.load(),showGear562,now,gearTap562.load(),gearSince562,gearPrev562));
     const bool padEnabled559=(play567 || padPage554) && touch_show_setting(TB_PAD_ICON);
-    const bool expanded559=padDraw554(padEnabled559,now,padTap554.load(),padSince554);
+    const bool expanded559=savePrompt || padDraw554(padEnabled559,now,padTap554.load(),padSince554);
     static uint64_t prev559;
     float slide559=padOffset559.load();
     float step559=prev559 && now>prev559?std::min(1.f,float(now-prev559)/(200*MS)):0.f;
     prev559=now;
-    slide559=!padEnabled559?0.f:std::clamp(slide559+(expanded559?-step559:step559),0.f,1.f);
+    slide559=(!padEnabled559 || savePrompt)?0.f:std::clamp(slide559+(expanded559?-step559:step559),0.f,1.f);
     padOffset559.store(slide559);
     if(padEnabled559){
         ImDrawList *fg=ImGui::GetForegroundDrawList();

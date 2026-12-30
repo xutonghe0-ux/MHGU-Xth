@@ -1338,6 +1338,10 @@ static void *renderer_tick(void *arg) {
         }
         // Mix into the front channels before converting the sink to the output layout.
         if (r->state == 0) se_switch_mix(sink, (int)N, (int)r->sample_rate, 6);
+        if (r->state == 0 && !held) {
+            extern void rm_pcm_mix(float *, uint32_t, uint32_t, float *);
+            rm_pcm_mix(sink, N, r->sample_rate, NULL);
+        }
         TraceStats snap;
         uint32_t open = 0;
         int report = r->vt && r->state == 0 && !held && ++r->ts.frames >= r->sample_rate / N;

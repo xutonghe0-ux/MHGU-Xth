@@ -39,6 +39,7 @@ std::mutex g_rect_mutex;
 float g_rect[4] = {};
 
 #ifdef __ANDROID__
+std::atomic<float> g_battery_watts{NAN};
 std::atomic<int> g_temp{INT_MIN};    // the battery's temperature, tenths of a degree C (INT_MIN: not known)
 std::atomic<int> g_thermal{-1};      // PowerManager.THERMAL_STATUS_*: 0 none .. 6 shutdown (-1: not known)
 std::atomic<float> g_headroom{NAN};  // getThermalHeadroom(10): 1 = the phone slows itself down (NaN: not known)
@@ -93,7 +94,7 @@ extern "C" void perfstats_poll(void) {
     static uint64_t last;
     static bool failed;
     static jclass cls;
-    static jmethodID m_temp, m_status, m_headroom;
+    static jmethodID m_temp, m_status, m_headroom, m_power;
     if (failed || !config_live_show_stats()) return;
     uint64_t now = SDL_GetTicksNS();
     if (last && now - last < 2000000000ull) return;
@@ -105,6 +106,7 @@ extern "C" void perfstats_poll(void) {
         if (cls) m_temp = env->GetStaticMethodID(cls, "batteryTempTenths", "()I");
         if (cls && !jfail(env)) m_status = env->GetStaticMethodID(cls, "thermalStatus", "()I");
         if (cls && !jfail(env)) m_headroom = env->GetStaticMethodID(cls, "thermalHeadroom", "()F");
+        if (cls && !jfail(env)) m_power = env->GetStaticMethodID(cls, "batteryPowerWatts", "()F");
         jfail(env);
         if (!cls || !m_temp || !m_status || !m_headroom) {
             failed = true;
@@ -118,6 +120,10 @@ extern "C" void perfstats_poll(void) {
     g_thermal = jfail(env) ? -1 : (int)s;
     jfloat r = env->CallStaticFloatMethod(cls, m_headroom);
     g_headroom = jfail(env) ? NAN : (float)r;
+    if (m_power) {
+        jfloat watts = env->CallStaticFloatMethod(cls, m_power);
+        g_battery_watts = jfail(env) ? NAN : watts;
+    }
 #endif
 }
 
@@ -128,7 +134,21 @@ extern "C" void perfstats_draw(float w, float h) {
     // frames) in each second, the last whole second's shown (the one going on until there is one)
     static uint64_t last, win_t0, win_n0, sec_t0;
     static float fps = -1, avg_ms, worst_cur, worst_ms;
+    static uint64_t outputStart, outputCount;
+    static float outputFps = -1;
+    const int interpolation = config_live_lsfg();
+    static int previousMode;
+    const bool modeChanged = interpolation != previousMode;
+    previousMode = interpolation;
     uint64_t now = SDL_GetTicksNS(), n = g_present_count;
+    if (!interpolation || modeChanged || !last || now - last > 5000000000ull) {
+        outputStart = 0;
+        outputFps = -1;
+    }
+    if (interpolation && !outputStart) {
+        outputStart = now;
+        outputCount = vk_interpolation_submitted_frames();
+    }
     if (!last || now - last > 5000000000ull) {  // (first shown, or after a long gap: hidden meanwhile, the app paused;
                                                 // a stall of a second or more still shows)
         win_t0 = sec_t0 = now, win_n0 = n;
@@ -138,6 +158,12 @@ extern "C" void perfstats_draw(float w, float h) {
         if (now - win_t0 >= 500000000ull) {
             double s = (now - win_t0) / 1e9;
             fps = (float)((n - win_n0) / s);
+            if (interpolation && now - outputStart >= 500000000ull) {
+                const uint64_t submitted = vk_interpolation_submitted_frames();
+                outputFps = (float)((submitted - outputCount) * 1e9 / (now - outputStart));
+                outputStart = now;
+                outputCount = submitted;
+            }
             avg_ms = n > win_n0 ? (float)(s * 1e3 / (double)(n - win_n0)) : 0;
             win_t0 = now, win_n0 = n;
         }
@@ -154,9 +180,17 @@ extern "C" void perfstats_draw(float w, float h) {
     decimal(ms, sizeof ms, avg_ms, es);
     decimal(mx, sizeof mx, worst_ms > 0 ? worst_ms : worst_cur, es);
     const char *SEP = " \xC2\xB7 ";  // (U+00B7)
-    Run runs[16];
+    Run runs[24];
     int nr = 0;
-    auto add = [&](const char *t, ImU32 c) { if (nr < 16) runs[nr++] = {t, c}; };
+    auto add = [&](const char *t, ImU32 c) { if (nr < IM_ARRAYSIZE(runs)) runs[nr++] = {t, c}; };
+    char output[24];
+    if (interpolation) {
+        if (outputFps >= 0) snprintf(output, sizeof output, "%.0f", outputFps);
+        else snprintf(output, sizeof output, "--");
+        add(zh ? "插帧 " : "FG ", GOLD);
+        add(output, outputFps > fps ? GOOD : INK);
+        add(SEP, DIM);
+    }
     float cap = config_live_fps();
     add(f, fps >= cap * .95f ? GOOD : fps >= cap * .75f ? GOLD : BAD);
     add(" FPS", GOLD);
@@ -172,6 +206,14 @@ extern "C" void perfstats_draw(float w, float h) {
     static const char *const STATUS_ZH[7] = {"", "\xE8\xBD\xBB\xE5\xBE\xAE", "\xE4\xB8\xAD\xE5\xBA\xA6",
                                               "\xE4\xB8\xA5\xE9\x87\x8D", "\xE4\xB8\xB4\xE7\x95\x8C",
                                               "\xE7\xB4\xA7\xE6\x80\xA5", "\xE5\x85\xB3\xE6\x9C\xBA"};
+    char power[16];
+    float watts = g_battery_watts;
+    if (std::isfinite(watts)) decimal(power, sizeof power, watts, es);
+    else snprintf(power, sizeof power, "--");
+    add(SEP, DIM);
+    add(zh ? "功耗 " : es ? "Consumo " : "Power ", GOLD);
+    add(power, INK);
+    add(" W", GOLD);
     char tc[16];
     int t = g_temp, st = g_thermal;
     float room = g_headroom;  // (NaN: every comparison false)

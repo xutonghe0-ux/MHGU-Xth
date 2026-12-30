@@ -426,10 +426,17 @@ void menulearn_frame(void) {
     // The choice can be driven entirely by the prompt, without a cursor update.
     // Check its shipped key even when learned variants fill scan_small's array.
     {
+        bool left701=false,right701=false;
         bool name_box=false, message_box=false, choice=false;
         int quantity=0,selected522=-1;
         for(int i=0;i<g_ncur;i++){
             const Piece *p=&g_cur[i];
+            // The two gender cards remain visible even when their cursor stops updating.
+            if(p->z>=90 && p->z<=110 && fabsf(p->y-387)<6 &&
+               fabsf(fabsf(p->w)-105)<12 && fabsf(fabsf(p->h)-105)<12){
+                if(fabsf(p->x-202)<6)left701=true;
+                if(fabsf(p->x-486)<6)right701=true;
+            }
             // Native highlighted quantity rows, before any screen scaling.
             if(fabsf(p->z-97)<1 && fabsf(fabsf(p->h)-17)<=2){
                 if(fabsf(p->x-712)<9 && fabsf(p->y-210)<7 && fabsf(fabsf(p->w)-90)<8)quantity=1;
@@ -448,6 +455,7 @@ void menulearn_frame(void) {
             }
         }
         extern void menu_frame520(bool,int);
+        gender_frame701(left701 && right701 && !choice);
         menu_frame520(choice,quantity);
         extern void choice_frame522(int);
         choice_frame522(selected522);

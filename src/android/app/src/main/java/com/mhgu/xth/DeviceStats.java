@@ -31,6 +31,25 @@ public final class DeviceStats {
         }
     }
 
+    /** Battery discharge estimate in watts, or NaN if unavailable or connected to external power. */
+    public static float batteryPowerWatts() {
+        try {
+            Context ctx = SDLActivity.getContext();
+            if (ctx == null) return Float.NaN;
+            Intent battery = ctx.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (battery == null || battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1) != 0)
+                return Float.NaN;
+            int millivolts = battery.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0);
+            BatteryManager manager = ctx.getSystemService(BatteryManager.class);
+            if (manager == null || millivolts <= 0) return Float.NaN;
+            int microamps = manager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
+            if (microamps == Integer.MIN_VALUE || microamps >= 0) return Float.NaN;
+            return (float)(-(double)microamps * millivolts / 1_000_000_000.0);
+        } catch (RuntimeException e) {
+            return Float.NaN;
+        }
+    }
+
     /** PowerManager.THERMAL_STATUS_*: 0 ninguno, 1 leve, 2 moderado, 3 grave, 4 crítico, 5 emergencia, 6 apagado; -1 si no se sabe. */
     public static int thermalStatus() {
         try {

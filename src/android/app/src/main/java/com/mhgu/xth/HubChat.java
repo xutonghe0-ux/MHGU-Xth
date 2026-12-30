@@ -54,7 +54,9 @@ final class HubChat {
                         .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                         .build();
-                vibrator.vibrate(VibrationEffect.createOneShot(70, 180), attributes);
+                int strength = Haptics.scaledAmplitude(180);
+                if (strength == 0) return;
+                vibrator.vibrate(VibrationEffect.createOneShot(70, strength), attributes);
                 note("media-channel vibration requested");
             } else {
                 note("device vibrator unavailable");

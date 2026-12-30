@@ -20,10 +20,40 @@ enum { TOUCH_AUTO, TOUCH_ON, TOUCH_OFF };  // [Touch] Controls (runtime/touch.cp
 enum { SW_OFF556=16, SW_XA556, SW_RXA556, SW_RX556, SW_RA556, SW_RB556,
        SW_ART1556, SW_ART2556, SW_ART3556, SW_RAB559, SW_RY559, SW_HOLDXA559, SW_DX561, SW_DA561, SW_DB561, SW_UPX561, SW_UPA561, SW_UPB561, SW_TOGGLE_R566,
        SW_PRE_R569, SW_PRE_X569, SW_PRE_A569, SW_PRE_XA569, SW_PRE_RB569, SW_PRE_RX569,
-       SW_ARC_RX569, SW_ARC_RA569, SW_TOGGLE_ZL570, SW_PRE_STICK579, SW_STICK_XA581, SW_GYRO615, SW_PRE_HOLD_X617, SW_HOLD_X617, SW_RAPID_A656, SW_COUNT556 };
+       SW_ARC_RX569, SW_ARC_RA569, SW_TOGGLE_ZL570, SW_PRE_STICK579, SW_STICK_XA581, SW_GYRO615, SW_PRE_HOLD_X617, SW_HOLD_X617, SW_RAPID_A656, SW_PAUSE664, SW_LEGACY_END, SW_CUSTOM=64, SW_CUSTOM_EXT=64+24*64, SW_COUNT556=SW_CUSTOM_EXT+24*64 };
+enum { OP_HOLD, OP_NOW, OP_UP, OP_SWIPE, OP_NOW_HOLD, OP_HOLD_RELEASE };
+enum { TR_NORMAL, TR_TOGGLE, TR_REPEAT, TR_VALOR, TR_AXIS, TR_VALOR_AXIS, TR_PREINPUT, TR_PREINPUT_AXIS };
+enum { KEY_LANCE=51, KEY_SWORD, KEY_AXE, KEY_NORMAL_GYRO };
+static inline int swipe_key(int a) { return a < SW_CUSTOM ? a : a%64; }
+// Preserve the saved IDs of the original four operations and six triggers.
+static inline int swipe_operation(int a) {
+    if(a<SW_CUSTOM_EXT)return (a-SW_CUSTOM)/64%4;
+    int index=(a-SW_CUSTOM_EXT)/64;
+    if(index>=18)return index-18;
+    return index<4?index:index<11?OP_NOW_HOLD:OP_HOLD_RELEASE;
+}
+static inline int swipe_trigger(int a) {
+    if(a<SW_CUSTOM_EXT)return (a-SW_CUSTOM)/256;
+    int index=(a-SW_CUSTOM_EXT)/64;
+    if(index>=18)return TR_PREINPUT_AXIS;
+    return index<4?TR_PREINPUT:index<11?index-4:index-11;
+}
+static inline int swipe_encode(int op, int key, int trigger) {
+    if(trigger==TR_PREINPUT_AXIS)return SW_CUSTOM_EXT+key+64*(18+op);
+    if(op==OP_HOLD_RELEASE)return SW_CUSTOM_EXT+key+64*(11+trigger);
+    if(op==OP_NOW_HOLD)return SW_CUSTOM_EXT+key+64*(4+trigger);
+    if(trigger==TR_PREINPUT)return SW_CUSTOM_EXT+key+64*op;
+    return SW_CUSTOM+key+64*(op+4*trigger);
+}
+static inline bool swipe_custom(int a) {
+    if (a < SW_CUSTOM || a >= SW_COUNT556) return false;
+    int key = swipe_key(a);
+    return key <= SW_RY559 || key == SW_GYRO615 || key == SW_PAUSE664 || key == KEY_NORMAL_GYRO ||
+           (key >= KEY_LANCE && key <= KEY_AXE);
+}
 static inline bool swipe_allowed569(int slot,int action) {
-    if ((unsigned)action >= SW_COUNT556) return false;
-    if (action == SW_RAPID_A656 || action == SW_GYRO615 || action == SW_TOGGLE_R566 || action == SW_TOGGLE_ZL570) return slot >= -1 && slot < 14;
+    if ((unsigned)action >= SW_LEGACY_END) return slot >= -1 && slot < 14 && swipe_custom(action);
+    if (action == SW_PAUSE664 || action == SW_RAPID_A656 || action == SW_GYRO615 || action == SW_TOGGLE_R566 || action == SW_TOGGLE_ZL570) return slot >= -1 && slot < 14;
     if (action < SW_HOLDXA559) return true;
     if ((unsigned)slot >= 14) return false;
     if (action == SW_PRE_HOLD_X617 || action == SW_HOLD_X617) return slot==10 || slot==11;
@@ -213,6 +243,8 @@ typedef struct {
     int edge_swipe, edge_button, edge_width; // Right edge gesture, common to all touch layouts
     int left_edge_swipe, left_edge_button, left_edge_width; // Left edge gesture, common to all touch layouts
     int ranged_three565; // Touch editor draft, persisted per layout
+    int normal_gyro, normal_gyro_x, normal_gyro_y, camera_tap_l;
+    float normal_gyro_gain;
     int point611,gyro611,gyro_reverse613,gyro_y614;
     int volume614[2];
     float gyro_gain611;
@@ -223,13 +255,22 @@ typedef struct {
     float touch_opacity;      // [Touch] Opacity: of the controls, 0.2 .. 1
     int render_scale;         // [Display] RenderScale: RenderResolution Auto's 3D size, percent of the screen's (25..100)
     int touch_vibration;      // [Touch] Vibration: a short tick when a touch control is pressed (runtime/haptics.c)
-    int phone_rumble;         // [Controls] PhoneRumble: the game's rumble on the phone's vibrator too (runtime/haptics.c)
+    int phone_rumble, monster_roar_vibration;         // [Controls] PhoneRumble: the game's rumble on the phone's vibrator too (runtime/haptics.c)
+    int vibration_strength;  // Percent of the original amplitude
+    int touch_vibration_strength;  // Percent of the original amplitude
+    int monster_vibration_strength;  // Percent of the original amplitude
+    int weapon_vibration_strength;  // Percent of the original amplitude
+    int monster_attack_vibration;
+    int weapon_extra_vibration;
+    int vibration_to_gamepad;
     int show_stats;           // [Performance] ShowStats: the frame rate and the phone's temperature on screen (perfstats)
     int pause_background;     // [Application] PauseInBackground: the game stops while the app is in the background
     int low_end;              // [Performance] LowEnd: 0 off, 1 a weak GPU's frame, 2 Toaster, 3 Brick
     int effects;              // [Graphics] Effects: 0 skip particle draws, without changing effect timing or gameplay
     int reserved_removed_npu656;
     int lsfg;
+    int custom664;
+    int material668, material_export668;
     int reserved_removed_upscaler656; // Reserved ABI slot, unused.
     int upscale_filter;       // [Graphics] UpscaleFilter: 0 smooth, 1 nearest-neighbour for the final present
     int full_textures;        // [Graphics] FullTextures: keep the largest CPU-decoded 3D texture mip on low-memory devices
@@ -280,7 +321,15 @@ typedef struct {
     int bottom_background;    // [Dual Screen] Background: BOTTOM_BG_*, under the panels
     int bottom_window, swap_screens;
     char bottom_wallpaper[64]; // [Dual Screen] Wallpaper: a BMP in the wallpapers folder, "" each in turn
+    int camera_key_speed, stick_deadzone[2], stick_camera_smoothing, forge_scale;
+    char forge_key[32], controller747[160];
 } Config;
+int config_live_camera_key_speed(void);
+int config_live_stick_deadzone(int index);
+int config_live_stick_camera_smoothing(void);
+int config_live_forge_key(void);
+int config_live_forge_scale(void);
+void config_live_controller747(char *out, unsigned size);
 #ifndef MHGU_NULL_BACKEND
 #define MHGU_DUAL_SCREEN 1
 #endif
@@ -485,7 +534,11 @@ int config_live_touch_auto_r(void);
 int config_live_touch_button_camera(void);
 int config_live_touch_floating(void);
 int config_live_lock_on(void);
-int config_live_persistent_lock_on(void);
+int config_normal_gyro(void);
+int config_normal_gyro_x(void);
+int config_normal_gyro_y(void);
+float config_normal_gyro_gain(void);
+int config_camera_tap_l(void);
 int config_live_touch_show(int button);        // TB_*
 void config_toggle_touch_dpad(void);           // shared by the hunt and menu layouts
 int config_live_touch_profile(void);
@@ -501,6 +554,14 @@ float config_live_touch_camera(void);
 float config_live_touch_opacity(void);
 int config_live_touch_vibration(void);  // [Touch] Vibration
 int config_live_phone_rumble(void);     // [Controls] PhoneRumble
+int config_live_vibration_strength(void);
+int config_live_touch_vibration_strength(void);
+int config_live_monster_vibration_strength(void);
+int config_live_weapon_vibration_strength(void);
+int config_live_monster_attack_vibration(void);
+int config_live_monster_roar_vibration(void);
+int config_live_weapon_extra_vibration(void);
+int config_live_vibration_to_gamepad(void);
 int config_live_show_stats(void);       // [Performance] ShowStats
 int config_live_pause_background(void); // [Application] PauseInBackground
 int config_live_shadows(void);          // [Performance] Shadows
@@ -513,6 +574,7 @@ int config_live_simple_touch_delay(int mode);
 int config_live_simple_touch_distance(int mode);
 int config_live_effects(void);          // [Graphics] Effects
 int config_live_lsfg(void);
+uint64_t vk_interpolation_submitted_frames(void);
 void vk_lsfg_status(char *out, int size);
 void vk_lsfg_import(void);
 int config_live_upscale_filter(void);   // [Graphics] UpscaleFilter
@@ -539,6 +601,7 @@ void config_set_scope_speeds(float x, float y);
 float config_live_scope_x(void);
 float config_live_scope_y(void);
 void config_toggle_gyro615(void);
+void config_toggle_normal_gyro(void);
 #ifdef __cplusplus
 }
 #endif

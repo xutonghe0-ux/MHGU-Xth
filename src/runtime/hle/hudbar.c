@@ -551,9 +551,21 @@ static int wheel_ammo615(uint16_t id){
     }
     return -1;
 }
+// Ordinary magazine eligibility does not establish siege eligibility.
+bool hudbar_siege_active669(uint32_t hunter) {
+    if (hunter != weapon_hunter() || weapon_type() != 4 || weapon_drawn() != 1)
+        return false;
+    const unsigned action=weapon_action(hunter);
+    if ((action >> 16) != 0x10) return false;
+    switch (action & 65535u) {
+    case 26: case 28: case 29: case 33: case 98: return true;
+    default: return false;
+    }
+}
 static bool wheel_reload615(Cpu *c,uint32_t h,uint16_t id){
     int shell=wheel_ammo615(id);
     if(shell<0 || shell>=74 || weapon_ranged(h)!=WEAPON_BOWGUN)return false;
+    if (hudbar_siege_active669(h)) return true;
     uint32_t pd=LD32(h+0x13c4u);
     if(!sane(pd))return true;
     uint32_t shot=hcall(c,0x2e19b8u,pd+4,(unsigned)shell,0);
@@ -625,55 +637,98 @@ static void ammo_snapshot617(Cpu *c,uint32_t h){
     pthread_mutex_unlock(&g_mu);
     if(owner==h && now<due && !steps && !reload)return;
     owner=h;due=now+100000000ull;
+    const bool siege=hudbar_siege_active669(h);
     AmmoSlot617 next[3]={{0}},all[50];unsigned native_slots619[50];int n=0,center=-1;
-    if(hud_has_bar(config_live_touch_hud()) && weapon_ranged(h)==WEAPON_BOWGUN && presence_in_quest()){
-        uint32_t pd=LD32(h+0x13c4u);int selected=(int)LD32(h+0x2b78u);
+    if(hud_has_bar(config_live_touch_hud()) && weapon_ranged(h)==WEAPON_BOW && presence_in_quest()){
+        // Native L+X/B owns selection. Never call the gun magazine setters here.
+        unsigned selectedSlot=LD32(h+0x2b80u)&255u;
+        all[n++]=(AmmoSlot617){412,0,-1,0,0,0};
+        center=0;
+        for(unsigned slot=0;slot<50;slot++){
+            unsigned code=hcall(c,0x4fef48u,h,slot,0);
+            if(code<208 || code>217)continue;
+            unsigned count=hcall(c,0x4ffba0u,h,slot,0);
+            if(!count || count>65535)continue;
+            int i=1;
+            while(i<n && all[i].id!=2*code)i++;
+            if(i==n)all[n++]=(AmmoSlot617){2*code,count,-1,0,0,0};
+            if(slot==selectedSlot)center=i;
+        }
+        next[1]=all[center];
+        if(n>1)next[0]=all[(center+n-1)%n];
+        if(n>2)next[2]=all[(center+1)%n];
+        static int last=-1;
+        if(last!=(int)selectedSlot){
+            LOG("[Xth] bow672 slot=%u center=%u types=%d\n",selectedSlot,next[1].id,n);
+            last=selectedSlot;
+        }
+    }else if(active){
+        uint32_t pd=LD32(h+0x13c4u);
+        int selected=(int)LD32(h+0x2b78u), matching_shell=-1;
+        unsigned selected_slot=LD8(h+0x2b80u);
         if(sane(pd))for(unsigned slot=0;slot<50;slot++){
             uint16_t id=(uint16_t)(2*hcall(c,0x4fef48u,h,slot,0));
             int shell=wheel_ammo615(id);if(!id || shell<0 || shell>=74)continue;
-            unsigned count=hcall(c,0x4ffba0u,h,slot,0);if(count>65535 || (!count && shell!=selected))continue;
+            unsigned count=hcall(c,0x4ffba0u,h,slot,0);if(count>65535)continue;
             uint32_t shot=hcall(c,0x2e19b8u,pd+4,(unsigned)shell,0);
             if(!shot || !hcall(c,0x2e1108u,shot,0,0))continue;
-            bool duplicate=false;for(int i=0;i<n;i++)if(all[i].shell==shell)duplicate=true;
-            if(duplicate)continue;
+            // The native refresh uses +75 for pouch ammunition. The built-in bank uses the shell directly.
+            unsigned item=id/2;
+            bool internal=item>=132 && item<=205;
+            unsigned magazine=(unsigned)shell+((item>=100 && item<=131)?75:0);
+            uint8_t loaded=magazine<=106?LD8(h+0x2b86u+magazine):0;
+            if(siege && slot==selected_slot && shell==(int)LD32(h+0x2b7cu)){
+                int rounds=(int16_t)LD16(h+0x3326u);
+                loaded=rounds>0 && rounds<=255?(uint8_t)rounds:0;
+            }
+            if(!count && !loaded && slot!=selected_slot)continue;
+            // Different native item IDs can share the same shell and have separate magazines.
+            int duplicate=0;
+            while(duplicate<n && all[duplicate].id!=id)++duplicate;
+            if(duplicate<n){
+                if(slot==selected_slot){center=duplicate;native_slots619[duplicate]=slot;}
+                continue;
+            }
+            bool can_siege=weapon_type()==4 && (LD8(shot+4)&3)==3;
             native_slots619[n]=slot;
-            all[n]=(AmmoSlot617){id,(uint16_t)count,shell};
-            if(shell==selected)center=n;
+            all[n]=(AmmoSlot617){id,(uint16_t)count,shell,loaded,internal,can_siege};
+            if(slot==selected_slot)center=n;
+            if(shell==selected && matching_shell<0)matching_shell=n;
             n++;
         }
         // The native selected-shell field can temporarily become invalid when the last round is fired.
         // Keep showing the remaining supported ammo instead of blanking all three HUD slots.
+        if(center<0)center=matching_shell;
         if(center<0 && n>0){
             for(int i=0;i<n;i++)if(all[i].count){center=i;break;}
             if(center<0)center=0;
             // The native selected-shell field can remain stale after the last
             // round is fired. Commit the fallback slot back to the game so the
             // next reload and subsequent snapshots use the same ammo identity.
-            ammo_select620(c,h,native_slots619[center],all[center].shell);
-            LOG("[Xth] ammo620 display fallback selected=%d shell=%d count=%u\n",selected,all[center].shell,all[center].count);
+
         }
         if(center>=0){
             // Keep the independent bar's center and the game's native ammo
             // selection identical. The native field may still point at an
             // exhausted shell even after the bar has moved to a stocked one.
-            if((int)all[center].shell != selected)
+            if(!siege && (all[center].shell!=selected || native_slots619[center]!=selected_slot))
                 ammo_select620(c,h,native_slots619[center],all[center].shell);
-            if(steps && n>1){
+            if(!siege && steps && n>1){
                 center=((center-steps)%n+n)%n;
                 ammo_select620(c,h,native_slots619[center],all[center].shell);
                 LOG("[Xth] ammo620 direct shell=%d steps=%d input=no-L\n",all[center].shell,steps);
             }
-            if(reload){
+            if(!siege && reload){
                 bool found=!use_id;
                 for(int i=0;i<n;i++)if(all[i].id==use_id){center=i;found=true;break;}
                 if(!found)reload=false;
             }
-            if(reload && all[center].count){
+            if(!siege && reload && all[center].count){
                 ammo_select620(c,h,native_slots619[center],all[center].shell);
                 if(weapon_drawn()==0){host_input_press("R",8);host_input_press("A",8);}
                 host_input_press("X",8);
                 LOG("[Xth] ammo620 reload input=X\n");
-            } else if(reload) {
+            } else if(!siege && reload) {
                 LOG("[Xth] ammo620 reload skipped: empty shell=%d\n",all[center].shell);
             }
             next[1]=all[center];

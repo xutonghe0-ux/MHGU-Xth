@@ -5,7 +5,7 @@ sdk=Path(os.environ['ANDROID_HOME']);bt=Path(os.environ.get('ANDROID_BUILD_TOOLS
 jdk=Path(os.environ['JAVA_HOME'])/'bin';ext='.exe' if os.name=='nt' else '';main=r/'src/android/app/src/main'
 def run(cmd):subprocess.run([str(x) for x in cmd],check=True)
 run([bt/('aapt2'+ext),'compile','--dir',main/'res','-o',b/'resources.zip'])
-run([bt/('aapt2'+ext),'link','-o',b/'base.apk','-I',sdk/'platforms/android-35/android.jar','--manifest',main/'AndroidManifest.xml','--java',b/'gen','--min-sdk-version','28','--target-sdk-version','35','--version-code','65800','--version-name','0.2.8','--auto-add-overlay','-R',b/'resources.zip'])
+run([bt/('aapt2'+ext),'link','-o',b/'base.apk','-I',sdk/'platforms/android-35/android.jar','--manifest',main/'AndroidManifest.xml','--java',b/'gen','--min-sdk-version','28','--target-sdk-version','35','--version-code','76800','--version-name','0.2.9','--auto-add-overlay','-R',b/'resources.zip'])
 coords=['com/squareup/okhttp3/okhttp/4.12.0/okhttp-4.12.0.jar','com/squareup/okio/okio-jvm/3.6.0/okio-jvm-3.6.0.jar','org/jetbrains/kotlin/kotlin-stdlib/1.9.10/kotlin-stdlib-1.9.10.jar','org/jetbrains/kotlin/kotlin-stdlib-jdk7/1.9.10/kotlin-stdlib-jdk7-1.9.10.jar','org/jetbrains/kotlin/kotlin-stdlib-jdk8/1.9.10/kotlin-stdlib-jdk8-1.9.10.jar','org/jetbrains/annotations/13.0/annotations-13.0.jar']
 libs=b/'java-libs';libs.mkdir(exist_ok=True)
 for c in coords:
@@ -27,11 +27,11 @@ with zipfile.ZipFile(b/'base.apk') as src,zipfile.ZipFile(unsigned,'w',zipfile.Z
   assert p.name!='libmhgugame.so';z.write(p,'lib/arm64-v8a/'+p.name)
  for p in (main/'assets').rglob('*'):
   if p.is_file():z.write(p,'assets/'+p.relative_to(main/'assets').as_posix())
-release=r/'release';release.mkdir(exist_ok=True);aligned=release/'MHGU-Xth-0.2.8-fix658-public-unsigned.apk'
+release=r/'release';release.mkdir(exist_ok=True);aligned=release/'MHGU-Xth-0.2.9-public-unsigned.apk'
 run([bt/('zipalign'+ext),'-f','-p','4',unsigned,aligned])
 # Signing is optional and requires the builder's own keystore. Secrets are read by apksigner from the environment.
 if os.environ.get('XTH_KEYSTORE'):
- target=release/'MHGU-Xth-0.2.8-fix658-public.apk'
+ target=release/'MHGU-Xth-0.2.9-public.apk'
  run([jdk/('java'+ext),'-jar',bt/'lib/apksigner.jar','sign','--ks',os.environ['XTH_KEYSTORE'],'--ks-key-alias',os.environ['XTH_KEY_ALIAS'],'--ks-pass','env:XTH_STORE_PASSWORD','--key-pass','env:XTH_KEY_PASSWORD','--out',target,aligned])
  run([jdk/('java'+ext),'-jar',bt/'lib/apksigner.jar','verify','--verbose',target])
  print(target)

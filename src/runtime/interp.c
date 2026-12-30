@@ -14,6 +14,25 @@
 // everything else costs nothing. A hit is looked at in bad_access, off the common path.
 __thread uint32_t g_ip_pc, g_ip_last;
 __thread Cpu *g_ip_cpu;
+__thread const InterpViews *g_interp_views;
+
+// Only an opted-in guest module sees these read aliases. A call to its
+// original (or another plugin) uses real memory, including on other threads.
+static inline bool viewed_pc(uint32_t pc) {
+    return g_interp_views && pc - g_interp_views->base < g_interp_views->text;
+}
+static void *view_read(uint32_t a, unsigned size) {
+    const InterpViews *v = g_interp_views;
+    if ((v->pages & (1ull << ((a >> 12) & 63))) && viewed_pc(g_ip_pc)) {
+        for (unsigned i = 0; i < v->count; ++i) {
+            const RmScopedReadV1 *r = &v->items[i];
+            uint32_t off = a - r->address;
+            if (off < r->size && size <= r->size - off) return (void *)(r->data + off);
+        }
+    }
+    return G2H(a);
+}
+
 #include "kernel.h"
 
 static __attribute__((noinline, cold)) void bad_access(uint32_t a, int size, int wr) {
@@ -28,6 +47,7 @@ static __attribute__((noinline, cold)) void bad_access(uint32_t a, int size, int
 
 static inline __attribute__((always_inline)) void *gchk(uint32_t a, int size, int wr) {
     if (__builtin_expect((a < 0x10000u) | (((a & 0x7FFFFFFFu) - 0x3C000000u) < 0x08000000u), 0)) bad_access(a, size, wr);
+    if (!wr && __builtin_expect(g_interp_views != NULL, 0)) return view_read(a, size);
     return G2H(a);
 }
 #undef LD8
@@ -1493,6 +1513,11 @@ static uint32_t code_word(uint32_t pc) {
 // where the function, interpreted too, returns into the detour - the detour's own run goes on from there.
 // (debug) A guest word whose changes by interpreted code are logged with the instruction (the control file's
 // "interpwatch": host_input.c).
+
+uint32_t (*g_interp_insn_hook)(Cpu *, uint32_t);
+uint32_t (*g_interp_insn_after)(Cpu *, uint32_t, uint32_t);
+int (*g_interp_insn_need_interp)(uint32_t);
+
 volatile uint32_t g_interp_watch;
 static volatile int watch_left;
 void interp_watch(uint32_t addr, int n) { watch_left = n, g_interp_watch = addr; }
@@ -1935,8 +1960,15 @@ static void interp_run_inner(Cpu *c) {
     for (;;) {
         int link = 0;
         uint32_t next;
-        if (__builtin_expect(g_interp_watch | read_hi, 0)) {
-            next = step_watched(c, pc, &link);
+        if (__builtin_expect(g_interp_watch | read_hi, 0) || g_interp_insn_hook || g_interp_insn_after) {
+            next = g_interp_insn_hook ? g_interp_insn_hook(c, pc) : 0;
+            if (!next) {
+                next = step_watched(c, pc, &link);
+                if (g_interp_insn_after) {
+                    uint32_t override = g_interp_insn_after(c, pc, next);
+                    if (override) next = override;
+                }
+            }
             n++;
             b = nb = NULL;
         } else {  // a block's ops while they run in sequence (pc: the op running)
@@ -2002,7 +2034,7 @@ static void interp_run_inner(Cpu *c) {
 
 static void run_inner(Cpu *c) {
 #ifdef HAVE_JIT
-    if (!(g_interp_watch | read_hi) && jit_enabled()) {
+    if (!(g_interp_watch | read_hi) && !(g_interp_insn_need_interp && g_interp_insn_need_interp(c->pc)) && jit_enabled()) {
         JitTls *t = jit_tls();
         if (t) {
             jit_run(c, t);
